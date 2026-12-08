@@ -20,6 +20,8 @@ pub enum LiveSyncStatus {
     Live { detail: String },
     /// Incremental delta patch is rescanning modified directories.
     Patching { dirs: usize },
+    /// OS change journal overflowed on a large tree; user can click Rescan when ready.
+    NeedsRescan,
     /// Loaded from cached binary index without native OS watcher support.
     Cached,
 }

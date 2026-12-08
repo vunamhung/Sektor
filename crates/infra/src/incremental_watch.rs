@@ -1,17 +1,42 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use sektor_platform::{FsWatchBatch, FsWatcher, start_fs_watcher};
+use sektor_platform::{FsDirtyDir, FsWatchBatch, FsWatcher, start_fs_watcher};
 
 use crate::incremental_plan::MAX_PATCH_DIRS;
 
 const MAX_ACCUMULATED_DIRS: usize = MAX_PATCH_DIRS * 2;
 
+#[derive(Debug, Default)]
+struct WatchAccumulator {
+    dirs: HashMap<PathBuf, bool>,
+    latest_event_id: u64,
+    rescan_required: bool,
+}
+
+impl WatchAccumulator {
+    fn take_batch(&mut self) -> FsWatchBatch {
+        let dirs = self
+            .dirs
+            .drain()
+            .map(|(path, recursive)| FsDirtyDir { path, recursive })
+            .collect();
+        let latest_event_id = std::mem::take(&mut self.latest_event_id);
+        let rescan_required = std::mem::take(&mut self.rescan_required);
+        FsWatchBatch {
+            dirs,
+            latest_event_id,
+            rescan_required,
+        }
+    }
+}
+
 /// Cloneable async receiver draining coalesced batches from a [`LiveWatchHandle`].
 #[derive(Debug, Clone)]
 pub struct LiveWatchReceiver {
-    acc: Arc<Mutex<FsWatchBatch>>,
+    acc: Arc<Mutex<WatchAccumulator>>,
     wakeup_rx: async_channel::Receiver<()>,
 }
 
@@ -20,7 +45,7 @@ impl LiveWatchReceiver {
     pub async fn recv_batch(&self) -> Option<FsWatchBatch> {
         loop {
             self.wakeup_rx.recv().await.ok()?;
-            let batch = std::mem::replace(&mut *self.acc.lock(), empty_batch());
+            let batch = self.acc.lock().take_batch();
             if !batch.dirs.is_empty() || batch.rescan_required || batch.latest_event_id != 0 {
                 return Some(batch);
             }
@@ -51,7 +76,7 @@ impl LiveWatchHandle {
 /// Starts a live OS filesystem watcher on `root` forwarding coalesced batches without dropping.
 #[must_use]
 pub fn start_live_watcher(root: &Path, since_event_id: Option<u64>) -> Option<LiveWatchHandle> {
-    let acc = Arc::new(Mutex::new(empty_batch()));
+    let acc = Arc::new(Mutex::new(WatchAccumulator::default()));
     let (wakeup_tx, wakeup_rx) = async_channel::bounded::<()>(1);
     let acc_cb = Arc::clone(&acc);
     let watcher = start_fs_watcher(root, since_event_id, move |batch| {
@@ -67,26 +92,27 @@ pub fn start_live_watcher(root: &Path, since_event_id: Option<u64>) -> Option<Li
     })
 }
 
-const fn empty_batch() -> FsWatchBatch {
-    FsWatchBatch {
-        dirs: Vec::new(),
-        latest_event_id: 0,
-        rescan_required: false,
-    }
-}
-
-fn merge_watch_batch(acc: &mut FsWatchBatch, batch: FsWatchBatch) {
+fn merge_watch_batch(acc: &mut WatchAccumulator, batch: FsWatchBatch) {
     acc.latest_event_id = acc.latest_event_id.max(batch.latest_event_id);
     if batch.rescan_required {
         acc.rescan_required = true;
         acc.dirs.clear();
-    } else if !acc.rescan_required {
-        if acc.dirs.len().saturating_add(batch.dirs.len()) > MAX_ACCUMULATED_DIRS {
+        return;
+    }
+    if acc.rescan_required {
+        return;
+    }
+    for dir in batch.dirs {
+        if let Some(existing) = acc.dirs.get_mut(&dir.path) {
+            *existing |= dir.recursive;
+            continue;
+        }
+        if acc.dirs.len() >= MAX_ACCUMULATED_DIRS {
             acc.rescan_required = true;
             acc.dirs.clear();
-        } else {
-            acc.dirs.extend(batch.dirs);
+            return;
         }
+        acc.dirs.insert(dir.path, dir.recursive);
     }
 }
 
@@ -106,8 +132,8 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_watch_batch_coalesces_and_caps_memory_with_rescan() {
-        let mut acc = empty_batch();
+    fn test_merge_watch_batch_coalesces_duplicates_and_caps_unique_dirs() {
+        let mut acc = WatchAccumulator::default();
         merge_watch_batch(
             &mut acc,
             FsWatchBatch {
@@ -116,33 +142,30 @@ mod tests {
                 rescan_required: false,
             },
         );
+        // Repeated events on already-queued directories must deduplicate, not overflow.
+        merge_watch_batch(
+            &mut acc,
+            FsWatchBatch {
+                dirs: vec![dirty(0), dirty(1), dirty(2)],
+                latest_event_id: 120,
+                rescan_required: false,
+            },
+        );
         assert!(!acc.rescan_required);
         assert_eq!(acc.dirs.len(), MAX_ACCUMULATED_DIRS);
-        assert_eq!(acc.latest_event_id, 100);
+        assert_eq!(acc.latest_event_id, 120);
 
         merge_watch_batch(
             &mut acc,
             FsWatchBatch {
-                dirs: vec![dirty(999)],
+                dirs: vec![dirty(MAX_ACCUMULATED_DIRS + 1)],
                 latest_event_id: 150,
                 rescan_required: false,
             },
         );
         assert!(acc.rescan_required);
-        assert_eq!(acc.dirs, Vec::new());
+        assert!(acc.dirs.is_empty());
         assert_eq!(acc.latest_event_id, 150);
-
-        merge_watch_batch(
-            &mut acc,
-            FsWatchBatch {
-                dirs: vec![dirty(1000)],
-                latest_event_id: 200,
-                rescan_required: false,
-            },
-        );
-        assert!(acc.rescan_required);
-        assert_eq!(acc.dirs, Vec::new());
-        assert_eq!(acc.latest_event_id, 200);
     }
 
     #[test]
@@ -152,7 +175,7 @@ mod tests {
             .build()
             .expect("build runtime");
         rt.block_on(async {
-            let acc = Arc::new(Mutex::new(empty_batch()));
+            let acc = Arc::new(Mutex::new(WatchAccumulator::default()));
             let (wakeup_tx, wakeup_rx) = async_channel::bounded::<()>(1);
             let rx = LiveWatchReceiver {
                 acc: Arc::clone(&acc),

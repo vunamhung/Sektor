@@ -7,6 +7,7 @@ mod db_schema;
 pub mod incremental;
 mod incremental_patch;
 mod incremental_plan;
+mod incremental_rollup;
 mod incremental_watch;
 pub mod index_store;
 pub mod logging;

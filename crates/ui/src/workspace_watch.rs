@@ -10,6 +10,8 @@ use crate::live_state::LiveSyncStatus;
 use crate::live_sync_worker::{LivePatchOutcome, PatchPayload, run_live_patch_blocking};
 use crate::workspace_view::WorkspaceView;
 
+const AUTO_RESCAN_NODE_LIMIT: usize = 50_000;
+
 enum WatchTick {
     Stop,
     Skip,
@@ -125,8 +127,7 @@ impl WorkspaceView {
             return WatchTick::Skip;
         }
         if batch.rescan_required {
-            tracing::info!(root = %root.display(), "live watcher requested full rescan");
-            self.start_scan_path(root.to_path_buf(), cx);
+            self.handle_watch_rescan(root, "OS journal requested full rescan", cx);
             return WatchTick::Stop;
         }
         let Some(tree) = self.tree.clone() else {
@@ -138,8 +139,7 @@ impl WorkspaceView {
                 WatchTick::Skip
             }
             DirtyPreview::FullRescan => {
-                tracing::info!(root = %root.display(), "live delta preview requires full rescan");
-                self.start_scan_path(root.to_path_buf(), cx);
+                self.handle_watch_rescan(root, "live delta preview requires full rescan", cx);
                 WatchTick::Stop
             }
             DirtyPreview::PatchDirs(dirs) => {
@@ -209,10 +209,25 @@ impl WorkspaceView {
                     self.restore_live_idle(cx);
                     return false;
                 }
-                tracing::info!(%reason, root = %root.display(), "live delta requires full rescan");
-                self.start_scan_path(root.to_path_buf(), cx);
+                self.handle_watch_rescan(root, &reason, cx);
                 true
             }
+        }
+    }
+
+    fn handle_watch_rescan(&mut self, root: &Path, reason: &str, cx: &mut Context<'_, Self>) {
+        let large_tree = self
+            .tree
+            .as_ref()
+            .is_some_and(|t| t.nodes.len() > AUTO_RESCAN_NODE_LIMIT);
+        if large_tree {
+            tracing::info!(%reason, root = %root.display(), "large tree out of sync; awaiting user rescan");
+            self.live.watcher = None;
+            self.live.status = LiveSyncStatus::NeedsRescan;
+            cx.notify();
+        } else {
+            tracing::info!(%reason, root = %root.display(), "live watcher auto-rescanning small tree");
+            self.start_scan_path(root.to_path_buf(), cx);
         }
     }
 

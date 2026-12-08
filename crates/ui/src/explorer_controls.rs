@@ -176,6 +176,7 @@ fn live_status_badge(status: &LiveSyncStatus, colors: ThemeColors) -> Option<Div
         LiveSyncStatus::Live { detail } => {
             Some(badge(format!("● Live · {detail}"), colors.success))
         }
+        LiveSyncStatus::NeedsRescan => Some(badge("Out of sync · Rescan", colors.warning)),
         LiveSyncStatus::Cached => Some(badge("Instant Cache", colors.muted_foreground)),
     }
 }

@@ -101,7 +101,14 @@ pub fn scan_blocking_with_cursor(
     let mut tree = pack_tree(root_path, raw_root, stats);
     attach_volume_stats(&mut tree);
     tree.stats.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok((tree, cursor))
+    // For huge trees that scan for multiple seconds, advance the saved cursor to scan completion
+    // so starting the live watcher does not immediately replay minutes of background cache noise.
+    let final_cursor = if tree.nodes.len() > 50_000 {
+        current_fsevent_cursor(&tree.root_path).or(cursor)
+    } else {
+        cursor
+    };
+    Ok((tree, final_cursor))
 }
 
 /// Builds persistence metadata stamped with the current Unix epoch and optional event cursor.

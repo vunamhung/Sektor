@@ -32,17 +32,16 @@ const VLNK: u32 = 5;
 /// rejects `getattrlistbulk(2)` with `ENOTSUP` / `EOPNOTSUPP`.
 pub(crate) fn read_dir_entries(path: &Path) -> Result<Vec<DirEntryMeta>, CoreError> {
     let dir_fd = open_dir_fd(path, true)?;
-    let dev = fstat_dev(dir_fd.as_raw_fd(), path)?;
 
     let result = BULK_BUF.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             if guard.len() < BULK_BUF_SIZE {
                 guard.resize(BULK_BUF_SIZE, 0);
             }
-            read_dir_with_buf(dir_fd.as_raw_fd(), dev, path, &mut guard)
+            read_dir_with_buf(dir_fd.as_raw_fd(), path, &mut guard)
         } else {
             let mut local_buf = vec![0u8; BULK_BUF_SIZE];
-            read_dir_with_buf(dir_fd.as_raw_fd(), dev, path, &mut local_buf)
+            read_dir_with_buf(dir_fd.as_raw_fd(), path, &mut local_buf)
         }
     });
 
@@ -66,9 +65,10 @@ enum BulkOutcome {
     Err(CoreError),
 }
 
-fn read_dir_with_buf(raw_fd: libc::c_int, dev: u64, path: &Path, buf: &mut [u8]) -> BulkOutcome {
+fn read_dir_with_buf(raw_fd: libc::c_int, path: &Path, buf: &mut [u8]) -> BulkOutcome {
     let mut attr_list = build_dir_attrlist();
     let mut entries = Vec::new();
+    let mut fallback_dev: Option<u64> = None;
 
     loop {
         #[allow(unsafe_code)]
@@ -102,7 +102,12 @@ fn read_dir_with_buf(raw_fd: libc::c_int, dev: u64, path: &Path, buf: &mut [u8])
         };
 
         for_each_record(buf, count, |cursor| {
-            if let Some(entry) = parse_dir_record(cursor, dev) {
+            if let Some(mut entry) = parse_dir_record(cursor, 0) {
+                if entry.dev == 0 {
+                    let dev =
+                        *fallback_dev.get_or_insert_with(|| fstat_dev(raw_fd, path).unwrap_or(0));
+                    entry.dev = dev;
+                }
                 entries.push(entry);
             }
         });

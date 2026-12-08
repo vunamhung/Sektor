@@ -64,11 +64,20 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 cast_precision_loss = "allow"
 
-# Optimize dependencies (gpui, taffy, resvg, rusqlite) even in dev so UI stays 120fps,
-# while keeping workspace crates at opt-level = 0 for fast incremental builds.
+# Optimize dependencies and scanning/index crates even in dev so UI stays 120fps
+# and large-disk scans + .skt binary index loads run at near-release speed.
 [profile.dev.package."*"]
 opt-level = 2
 debug = 0
+
+[profile.dev.package.sektor-core]
+opt-level = 2
+
+[profile.dev.package.sektor-platform]
+opt-level = 2
+
+[profile.dev.package.sektor-infra]
+opt-level = 2
 
 [profile.release]
 lto = "thin"

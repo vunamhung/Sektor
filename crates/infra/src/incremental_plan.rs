@@ -15,7 +15,7 @@ const SYNTHETIC_MACOS_ROOTS: [&str; 8] = [
     "/.DocumentRevisions-V100",
     "/.TemporaryItems",
 ];
-pub(crate) const MAX_PATCH_DIRS: usize = 128;
+pub(crate) const MAX_PATCH_DIRS: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlannedDir {
@@ -90,6 +90,8 @@ pub(crate) fn plan_dirty_dirs_with(
     if merged.get("").is_some_and(|(_, rec)| *rec) {
         return DirtyPlan::FullRescan("root directory requires recursive rescan");
     }
+
+    crate::incremental_rollup::rollup_busy_subtrees(root, &mut merged, MAX_PATCH_DIRS);
 
     let mut out: Vec<PlannedDir> = merged
         .iter()
