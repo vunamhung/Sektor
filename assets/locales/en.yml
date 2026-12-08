@@ -1,0 +1,29 @@
+_version: 2
+app:
+  title: "Rust GPUI Boilerplate"
+  subtitle: "Fast, lightweight, native desktop workspace"
+sidebar:
+  notes: "Notes"
+  settings: "Settings"
+notes:
+  placeholder: "Add a note and press Enter..."
+  search_placeholder: "Filter notes (fuzzy search)..."
+  add: "Add Note"
+  empty: "No notes yet. Create one above."
+  no_matches: "No matching notes."
+  created_toast: "Note added"
+  deleted_toast: "Note deleted"
+  empty_error: "Note title cannot be empty"
+theme:
+  toggle: "Toggle Theme"
+  system: "System"
+  light: "Light"
+  dark: "Dark"
+command:
+  open_palette: "Command Palette (Cmd+K)"
+  palette_title: "Quick Actions"
+  palette_hint: "Switch theme or jump to a section"
+settings:
+  title: "Preferences"
+  theme_label: "Appearance"
+  save_toast: "Preferences saved"

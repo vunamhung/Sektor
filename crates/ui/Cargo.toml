@@ -1,0 +1,18 @@
+[package]
+name = "app-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+app-core.workspace = true
+app-infra.workspace = true
+async-channel.workspace = true
+gpui.workspace = true
+rust-embed.workspace = true
+rust-i18n.workspace = true
+tracing.workspace = true
