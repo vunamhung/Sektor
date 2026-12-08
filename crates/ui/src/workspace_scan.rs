@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_channel::Receiver;
 use gpui::Context;
 use sektor_core::{BloatFinding, CoreError, ScanTree, detect_bloat};
-use sektor_infra::{Database, ScanEvent, start_scan};
+use sektor_infra::{ScanEvent, start_scan};
 use sektor_platform::{check_full_disk_access, list_apfs_snapshots, list_volumes};
 
-use crate::state::{ActiveSection, ScanProgress, TimelineState, build_direct_entries};
+use crate::state::{ActiveSection, ScanProgress, build_direct_entries, estimate_expected_bytes};
+use crate::workspace_actions::{load_timeline_blocking, spawn_timeline_apply};
 use crate::workspace_view::WorkspaceView;
 
 impl WorkspaceView {
@@ -30,13 +30,8 @@ impl WorkspaceView {
         self.scan_seq = self.scan_seq.wrapping_add(1);
         let seq = self.scan_seq;
         self.section = ActiveSection::Explorer;
-        self.scan_progress = Some(ScanProgress {
-            root: root.clone(),
-            files: 0,
-            dirs: 0,
-            bytes: 0,
-            current_path: String::new(),
-        });
+        let expected_bytes = estimate_expected_bytes(&root, &self.volumes, &self.timeline.history);
+        self.scan_progress = Some(ScanProgress::new(root.clone(), expected_bytes));
 
         let handle = start_scan(root, &self.runtime);
         let rx = handle.rx.clone();
@@ -51,21 +46,40 @@ impl WorkspaceView {
                         files_scanned,
                         dirs_scanned,
                         bytes_scanned,
+                        progress_ratio,
                         current_path,
                     } => {
                         let _ = this.update(cx, |view, cx| {
                             if view.scan_seq == seq
                                 && let Some(p) = &mut view.scan_progress
                             {
-                                p.files = files_scanned;
-                                p.dirs = dirs_scanned;
-                                p.bytes = bytes_scanned;
-                                p.current_path = current_path;
+                                p.apply_event(
+                                    files_scanned,
+                                    dirs_scanned,
+                                    bytes_scanned,
+                                    progress_ratio,
+                                    current_path,
+                                );
                                 cx.notify();
                             }
                         });
                     }
                     ScanEvent::Completed(arc_tree) => {
+                        let current = this
+                            .update(cx, |view, cx| {
+                                if view.scan_seq != seq {
+                                    return false;
+                                }
+                                if let Some(p) = &mut view.scan_progress {
+                                    p.mark_finalizing();
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !current {
+                            break;
+                        }
                         let (btx, brx) = async_channel::bounded(1);
                         runtime.spawn_blocking(move || {
                             let findings = detect_bloat(&arc_tree);
@@ -73,39 +87,38 @@ impl WorkspaceView {
                         });
                         match brx.recv().await {
                             Ok((arc_tree, findings)) => {
-                                let _ = this.update(cx, |view, cx| {
-                                    view.finish_scan(seq, arc_tree, findings, cx);
+                                let _ = this.update(cx, |v, cx| {
+                                    v.finish_scan(seq, arc_tree, findings, cx);
                                 });
                             }
                             Err(_) => {
-                                let _ = this.update(cx, |view, cx| {
-                                    if view.scan_seq == seq {
-                                        view.active_scan = None;
-                                        view.scan_progress = None;
-                                        cx.notify();
-                                    }
-                                });
+                                let _ = this.update(cx, |v, cx| v.clear_failed_scan(seq, None, cx));
                             }
                         }
                         break;
                     }
                     ScanEvent::Failed(err) => {
-                        let _ = this.update(cx, |view, cx| {
-                            if view.scan_seq == seq {
-                                view.active_scan = None;
-                                view.scan_progress = None;
-                                if !matches!(err, CoreError::Canceled) {
-                                    view.show_toast(err.to_string(), true, cx);
-                                }
-                                cx.notify();
-                            }
-                        });
+                        let _ = this.update(cx, |v, cx| v.clear_failed_scan(seq, Some(err), cx));
                         break;
                     }
                 }
             }
         })
         .detach();
+    }
+
+    fn clear_failed_scan(&mut self, seq: u64, err: Option<CoreError>, cx: &mut Context<'_, Self>) {
+        if self.scan_seq != seq {
+            return;
+        }
+        self.active_scan = None;
+        self.scan_progress = None;
+        if let Some(err) = err
+            && !matches!(err, CoreError::Canceled)
+        {
+            self.show_toast(err.to_string(), true, cx);
+        }
+        cx.notify();
     }
 
     /// Cancels the active background scan if one is running.
@@ -198,50 +211,5 @@ impl WorkspaceView {
             let _ = tx.send_blocking(load_timeline_blocking(&db, preferred_root.as_deref()));
         });
         spawn_timeline_apply(rx, timeline_seq, cx);
-    }
-}
-
-fn spawn_timeline_apply(
-    rx: Receiver<TimelineState>,
-    timeline_seq: u64,
-    cx: &mut Context<'_, WorkspaceView>,
-) {
-    cx.spawn(async move |this, cx| {
-        if let Ok(timeline) = rx.recv().await {
-            let _ = this.update(cx, |view, cx| {
-                if view.timeline_seq == timeline_seq {
-                    view.timeline = timeline;
-                    cx.notify();
-                }
-            });
-        }
-    })
-    .detach();
-}
-
-fn load_timeline_blocking(db: &Database, preferred_root: Option<&str>) -> TimelineState {
-    let history = db.list_scans(None, 50).unwrap_or_else(|err| {
-        tracing::warn!(%err, "failed to load scan history");
-        Vec::new()
-    });
-    let diff_root = preferred_root
-        .map(str::to_owned)
-        .or_else(|| history.first().map(|s| s.root_path.clone()));
-    let (prev_scan, curr_scan, deltas) = match diff_root
-        .as_deref()
-        .and_then(|root| db.latest_diff_for_root(root).transpose())
-    {
-        Some(Ok((prev, curr, deltas))) => (Some(prev), Some(curr), deltas),
-        Some(Err(err)) => {
-            tracing::warn!(%err, "failed to compute scan diff");
-            (None, None, Vec::new())
-        }
-        None => (None, None, Vec::new()),
-    };
-    TimelineState {
-        history,
-        prev_scan,
-        curr_scan,
-        deltas,
     }
 }

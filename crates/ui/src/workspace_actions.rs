@@ -1,14 +1,16 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use async_channel::Receiver;
 use gpui::Context;
 use rust_i18n::t;
 use sektor_core::{CoreError, NodeId, SizeUnit, ThemePreference};
+use sektor_infra::Database;
 use sektor_platform::{
     open_full_disk_access_settings, pick_folder_dialog, preview_quick_look, reveal_in_file_manager,
 };
 
-use crate::state::{ActiveSection, ExplorerMode};
+use crate::state::{ActiveSection, ExplorerMode, TimelineState};
 use crate::theme::{apply_theme, next_theme_preference};
 use crate::workspace_view::WorkspaceView;
 
@@ -177,5 +179,50 @@ impl WorkspaceView {
             }
         })
         .detach();
+    }
+}
+
+pub(crate) fn spawn_timeline_apply(
+    rx: Receiver<TimelineState>,
+    timeline_seq: u64,
+    cx: &mut Context<'_, WorkspaceView>,
+) {
+    cx.spawn(async move |this, cx| {
+        if let Ok(timeline) = rx.recv().await {
+            let _ = this.update(cx, |view, cx| {
+                if view.timeline_seq == timeline_seq {
+                    view.timeline = timeline;
+                    cx.notify();
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+pub(crate) fn load_timeline_blocking(db: &Database, preferred_root: Option<&str>) -> TimelineState {
+    let history = db.list_scans(None, 50).unwrap_or_else(|err| {
+        tracing::warn!(%err, "failed to load scan history");
+        Vec::new()
+    });
+    let diff_root = preferred_root
+        .map(str::to_owned)
+        .or_else(|| history.first().map(|s| s.root_path.clone()));
+    let (prev_scan, curr_scan, deltas) = match diff_root
+        .as_deref()
+        .and_then(|root| db.latest_diff_for_root(root).transpose())
+    {
+        Some(Ok((prev, curr, deltas))) => (Some(prev), Some(curr), deltas),
+        Some(Err(err)) => {
+            tracing::warn!(%err, "failed to compute scan diff");
+            (None, None, Vec::new())
+        }
+        None => (None, None, Vec::new()),
+    };
+    TimelineState {
+        history,
+        prev_scan,
+        curr_scan,
+        deltas,
     }
 }

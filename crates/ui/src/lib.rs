@@ -14,6 +14,7 @@ pub mod explorer_search;
 pub mod explorer_view;
 pub mod i18n;
 pub mod primitives;
+mod scan_progress_view;
 pub mod settings_view;
 pub mod sidebar;
 pub mod sidebar_volumes;

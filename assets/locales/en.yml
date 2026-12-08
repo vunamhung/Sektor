@@ -1,4 +1,4 @@
-_version: 2
+_version: 1
 app:
   title: "Sektor"
   subtitle: "GPU-accelerated disk analyzer & storage intelligence"

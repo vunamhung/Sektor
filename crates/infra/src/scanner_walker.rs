@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use sektor_core::{CoreError, NodeKind, RawTreeNode};
 use sektor_platform::{is_permission_error, read_dir_entries};
 
-use crate::scanner_context::WalkContext;
+use crate::scanner_context::{PROGRESS_SCALE, WalkContext};
 
 const CANCEL_CHECK_MASK: usize = 1023;
 
@@ -13,6 +13,7 @@ struct DirTarget {
     name: String,
     modified_epoch: i64,
     in_firmlink: bool,
+    weight: u64,
 }
 
 pub(crate) fn walk_root(
@@ -30,6 +31,7 @@ pub(crate) fn walk_root(
         name,
         modified_epoch,
         in_firmlink: false,
+        weight: PROGRESS_SCALE,
     };
     walk_dir(ctx, target, true)?
         .ok_or_else(|| CoreError::Scan(format!("failed to scan root {}", root_path.display())))
@@ -49,6 +51,7 @@ fn walk_dir(
         Err(err) if is_root => return Err(err),
         Err(err) if is_permission_error(&err) => {
             ctx.record_permission_denied_dir();
+            ctx.complete_weight(target.weight);
             return Ok(Some(dir_node(
                 target.name,
                 target.modified_epoch,
@@ -58,6 +61,7 @@ fn walk_dir(
         }
         Err(err) => {
             tracing::debug!(path = %target.path.display(), error = %err, "skipping unreadable dir");
+            ctx.complete_weight(target.weight);
             return Ok(Some(dir_node(
                 target.name,
                 target.modified_epoch,
@@ -73,6 +77,7 @@ fn walk_dir(
             .iter()
             .all(|e| !ctx.allows_entry_dev(&target.path, e.dev, target.in_firmlink))
     {
+        ctx.complete_weight(target.weight);
         return Ok(None);
     }
 
@@ -81,8 +86,13 @@ fn walk_dir(
     let mut children = Vec::with_capacity(entries.len());
     let mut subdirs = Vec::new();
     for (idx, entry) in entries.into_iter().enumerate() {
-        if (idx & CANCEL_CHECK_MASK) == 0 && ctx.is_canceled() {
-            return Err(CoreError::Canceled);
+        if (idx & CANCEL_CHECK_MASK) == 0 {
+            if ctx.is_canceled() {
+                return Err(CoreError::Canceled);
+            }
+            if idx > 0 {
+                ctx.maybe_emit_progress(&target.path);
+            }
         }
         if entry.kind == NodeKind::Directory {
             let child_path = target.path.join(&entry.name);
@@ -93,6 +103,7 @@ fn walk_dir(
                     name: entry.name,
                     modified_epoch: entry.modified_epoch,
                     in_firmlink: next_fw,
+                    weight: 0,
                 });
             }
         } else {
@@ -100,13 +111,18 @@ fn walk_dir(
         }
     }
 
-    if subdirs.len() == 1 {
-        if let Some(single) = subdirs.into_iter().next()
-            && let Some(node) = walk_dir(ctx, single, false)?
-        {
-            children.push(node);
+    if subdirs.is_empty() {
+        ctx.complete_weight(target.weight);
+        ctx.maybe_emit_progress(&target.path);
+    } else if subdirs.len() == 1 {
+        if let Some(mut single) = subdirs.into_iter().next() {
+            single.weight = target.weight;
+            if let Some(node) = walk_dir(ctx, single, false)? {
+                children.push(node);
+            }
         }
-    } else if !subdirs.is_empty() {
+    } else {
+        distribute_weights(&mut subdirs, target.weight);
         let sub_nodes = subdirs
             .into_par_iter()
             .map(|sub| walk_dir(ctx, sub, false))
@@ -120,6 +136,16 @@ fn walk_dir(
         false,
         children,
     )))
+}
+
+fn distribute_weights(subdirs: &mut [DirTarget], total: u64) {
+    let count = u64::try_from(subdirs.len()).unwrap_or(u64::MAX).max(1);
+    let base = total / count;
+    let rem = total % count;
+    for (idx, sub) in subdirs.iter_mut().enumerate() {
+        let extra = u64::from(u64::try_from(idx).unwrap_or(u64::MAX) < rem);
+        sub.weight = base + extra;
+    }
 }
 
 const fn dir_node(

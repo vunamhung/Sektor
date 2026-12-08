@@ -20,6 +20,8 @@ pub enum ScanEvent {
         files_scanned: u64,
         dirs_scanned: u64,
         bytes_scanned: u64,
+        /// Monotonic tree-traversal completion fraction in `0.0..=1.0`.
+        progress_ratio: f32,
         current_path: String,
     },
     Completed(Arc<ScanTree>),

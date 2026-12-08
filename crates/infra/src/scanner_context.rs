@@ -10,12 +10,14 @@ use crate::scanner::ScanEvent;
 use crate::scanner_guards::{HardlinkTable, MountGuard};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const PROGRESS_SCALE: u64 = 1_000_000;
 
 #[derive(Default)]
 struct ScanCounters {
     files: AtomicU64,
     dirs: AtomicU64,
     bytes: AtomicU64,
+    progress_ppm: AtomicU64,
     permission_denied: AtomicU64,
     hardlink_deduped: AtomicU64,
     hardlink_saved: AtomicU64,
@@ -73,6 +75,23 @@ impl<'a> WalkContext<'a> {
         self.maybe_emit_progress(current_path);
     }
 
+    pub(crate) fn complete_weight(&self, weight: u64) {
+        if weight > 0 {
+            self.counters
+                .progress_ppm
+                .fetch_add(weight, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn progress_ratio(&self) -> f32 {
+        let ppm = self
+            .counters
+            .progress_ppm
+            .load(Ordering::Relaxed)
+            .min(PROGRESS_SCALE);
+        ppm as f32 / PROGRESS_SCALE as f32
+    }
+
     pub(crate) fn record_permission_denied_dir(&self) {
         self.counters.dirs.fetch_add(1, Ordering::Relaxed);
         self.counters
@@ -80,7 +99,7 @@ impl<'a> WalkContext<'a> {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    fn maybe_emit_progress(&self, current_path: &Path) {
+    pub(crate) fn maybe_emit_progress(&self, current_path: &Path) {
         let Some(tx) = self.progress_tx else {
             return;
         };
@@ -104,6 +123,7 @@ impl<'a> WalkContext<'a> {
             files_scanned: self.counters.files.load(Ordering::Relaxed),
             dirs_scanned: self.counters.dirs.load(Ordering::Relaxed),
             bytes_scanned: self.counters.bytes.load(Ordering::Relaxed),
+            progress_ratio: self.progress_ratio(),
             current_path: current_path.to_string_lossy().into_owned(),
         });
     }

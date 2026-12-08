@@ -3,16 +3,16 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use rust_i18n::t;
-use sektor_core::{SizeUnit, format_bytes, format_count};
 
 use crate::explorer_controls::{render_stats_strip, render_top_controls};
 use crate::explorer_list::render_explorer_list;
 use crate::primitives::{ButtonVariant, button};
-use crate::state::{ExplorerMode, ScanProgress};
+use crate::scan_progress_view::{render_scanning_banner, render_scanning_card};
+use crate::state::ExplorerMode;
 use crate::theme::{ThemeColors, theme};
 use crate::workspace_view::WorkspaceView;
 
-/// Renders the main Explorer workspace (onboarding, live scan banner, controls, charts, list).
+/// Renders the main Explorer workspace (onboarding, live scan progress, controls, charts, list).
 pub fn render_explorer(
     view: &WorkspaceView,
     cx: &mut Context<'_, WorkspaceView>,
@@ -21,16 +21,17 @@ pub fn render_explorer(
     let unit = view.config.size_unit;
     let mut root = div().flex().flex_col().flex_1().min_h_0().min_w_0().gap_3();
 
+    let Some(tree) = view.tree.as_deref() else {
+        let placeholder = match &view.scan_progress {
+            Some(progress) => render_scanning_card(progress, unit, colors, cx),
+            None => render_onboarding(view, colors, cx),
+        };
+        return root.child(placeholder);
+    };
+
     if let Some(progress) = &view.scan_progress {
         root = root.child(render_scanning_banner(progress, unit, colors, cx));
     }
-
-    let Some(tree) = view.tree.as_deref() else {
-        if view.scan_progress.is_none() {
-            root = root.child(render_onboarding(view, colors, cx));
-        }
-        return root;
-    };
 
     let list_pane = render_explorer_list(view.visible_entries.len(), colors, cx);
     let main_body = render_main_split(view, list_pane, colors);
@@ -163,84 +164,4 @@ fn render_onboarding(
         .items_center()
         .justify_center()
         .child(card)
-}
-
-fn render_scanning_banner(
-    progress: &ScanProgress,
-    unit: SizeUnit,
-    colors: ThemeColors,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
-    let title = format!("Scanning {}...", progress.root.display());
-    let counters = format!(
-        "{} files • {} dirs • {}",
-        format_count(progress.files),
-        format_count(progress.dirs),
-        format_bytes(progress.bytes, unit),
-    );
-    let current = if progress.current_path.is_empty() {
-        t!("explorer.scanning").into_owned()
-    } else {
-        progress.current_path.clone()
-    };
-
-    let info = div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w_0()
-        .gap_0p5()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.foreground)
-                        .truncate()
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.accent)
-                        .whitespace_nowrap()
-                        .child(counters),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_xs()
-                .text_color(colors.muted_foreground)
-                .child(current),
-        );
-
-    div()
-        .w_full()
-        .px_3()
-        .py_2()
-        .rounded_lg()
-        .border_1()
-        .border_color(colors.accent)
-        .bg(colors.surface_elevated)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(info)
-        .child(
-            button(
-                "scan-cancel-btn",
-                t!("explorer.cancel").into_owned(),
-                ButtonVariant::Danger,
-                false,
-                colors,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx))),
-        )
 }

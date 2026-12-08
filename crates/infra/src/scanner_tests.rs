@@ -55,8 +55,12 @@ fn test_scan_blocking_dedups_hardlinks_and_skips_symlink_cycles() {
     drop(tx);
 
     let mut progress_count = 0usize;
+    let mut last_ratio = 0.0f32;
     while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, ScanEvent::Progress { .. }) {
+        if let ScanEvent::Progress { progress_ratio, .. } = ev {
+            assert!((0.0..=1.0).contains(&progress_ratio));
+            assert!(progress_ratio >= last_ratio);
+            last_ratio = progress_ratio;
             progress_count += 1;
         }
     }
@@ -136,4 +140,25 @@ fn test_start_scan_emits_completed_event_and_handle_cancel() {
     assert_eq!(tree.stats.file_count, 1);
     assert_eq!(tree.stats.total_logical_bytes, 6);
     handle.cancel();
+}
+
+#[test]
+fn test_walk_progress_ratio_reaches_full_completion_across_nested_dirs() {
+    use crate::scanner_context::WalkContext;
+    use crate::scanner_walker::walk_root;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for branch in ["a", "b", "c"] {
+        let bdir = dir.path().join(branch);
+        fs::create_dir(&bdir).expect("create branch");
+        fs::create_dir(bdir.join("leaf1")).expect("create leaf1");
+        fs::create_dir(bdir.join("leaf2")).expect("create leaf2");
+        fs::write(bdir.join("leaf1/data.bin"), b"12345").expect("write file");
+    }
+    fs::create_dir(dir.path().join("empty")).expect("create empty");
+
+    let cancel = AtomicBool::new(false);
+    let ctx = WalkContext::new(dir.path(), &cancel, None);
+    let _ = walk_root(&ctx, dir.path(), 0).expect("walk_root");
+    assert!((ctx.progress_ratio() - 1.0).abs() < f32::EPSILON);
 }
