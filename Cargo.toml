@@ -28,12 +28,13 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 jiff = "1"
-libc = "0.2"
+# Pin <0.2.190: gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 references libc::ENOATTR on Linux, removed in libc 0.2.190.
+libc = ">=0.2.150, <0.2.190"
 mimalloc = "0.1"
 nucleo-matcher = "0.3"
 parking_lot = "0.12"
 rayon = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 rust-embed = "8"
 rust-i18n = "3"
 serde = { version = "1", features = ["derive"] }
