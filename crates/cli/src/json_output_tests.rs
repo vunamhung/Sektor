@@ -2,6 +2,7 @@ use std::path::Path;
 
 use sektor_core::{FullDiskAccessStatus, SizeUnit};
 
+use crate::commands::ScanSyncMode;
 use crate::output::{write_bloat, write_diff, write_scan, write_volumes};
 use crate::output_tests::{sample_diff, sample_findings, sample_tree, sample_volumes};
 
@@ -30,14 +31,49 @@ fn test_volumes_json_output() {
 fn test_scan_json_output() {
     let tree = sample_tree();
     let mut buf = Vec::new();
-    write_scan(&mut buf, &tree, 10, Some(7), SizeUnit::Decimal, true).expect("write scan json");
+    write_scan(
+        &mut buf,
+        &tree,
+        10,
+        Some(7),
+        ScanSyncMode::Full,
+        SizeUnit::Decimal,
+        true,
+    )
+    .expect("write scan json");
 
     let parsed: serde_json::Value = serde_json::from_slice(&buf).expect("valid json");
     assert_eq!(parsed["root_path"], "/Users/dev/project");
     assert_eq!(parsed["saved_scan_id"], 7);
+    assert_eq!(parsed["sync_mode"], "full");
     assert_eq!(parsed["stats"]["duration_ms"], 42);
     assert_eq!(parsed["top_children"][0]["name"], "target");
     assert_eq!(parsed["top_children"][1]["name"], "clip.mp4");
+}
+
+#[test]
+fn test_scan_json_output_sync_modes() {
+    let tree = sample_tree();
+    let cases = [
+        (ScanSyncMode::CachedFresh, "cached_fresh"),
+        (
+            ScanSyncMode::IncrementalPatched {
+                dirs: 3,
+                duration_ms: 12,
+            },
+            "incremental_patched",
+        ),
+        (ScanSyncMode::CachedOnly, "cached_only"),
+    ];
+    for (mode, expected) in cases {
+        let mut buf = Vec::new();
+        write_scan(&mut buf, &tree, 5, None, mode, SizeUnit::Decimal, true)
+            .expect("write scan json");
+        let parsed: serde_json::Value = serde_json::from_slice(&buf).expect("valid json");
+        assert_eq!(parsed["sync_mode"], expected);
+        assert_eq!(parsed["root_path"], "/Users/dev/project");
+        assert!(parsed["saved_scan_id"].is_null());
+    }
 }
 
 #[test]

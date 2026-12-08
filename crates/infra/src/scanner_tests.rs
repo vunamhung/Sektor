@@ -128,7 +128,7 @@ fn test_start_scan_emits_completed_event_and_handle_cancel() {
     while let Ok(event) = handle.rx.recv_blocking() {
         match event {
             ScanEvent::Progress { .. } => {}
-            ScanEvent::Completed(tree) => {
+            ScanEvent::Completed { tree, .. } => {
                 completed = Some(tree);
                 break;
             }

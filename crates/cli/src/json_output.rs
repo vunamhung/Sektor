@@ -7,6 +7,7 @@ use sektor_core::{
 };
 use serde::Serialize;
 
+use crate::commands::ScanSyncMode;
 use crate::table::{BloatSafetySummary, ChildEntry};
 
 #[derive(Serialize)]
@@ -33,6 +34,7 @@ struct ScanChildPayload<'a> {
 struct ScanPayload<'a> {
     root_path: String,
     saved_scan_id: Option<i64>,
+    sync_mode: &'static str,
     stats: &'a ScanStats,
     top_children: Vec<ScanChildPayload<'a>>,
 }
@@ -88,6 +90,7 @@ pub(crate) fn write_scan_json(
     tree: &ScanTree,
     children: &[ChildEntry],
     saved_scan_id: Option<i64>,
+    sync_mode: ScanSyncMode,
 ) -> anyhow::Result<()> {
     let total_bytes = tree.stats.total_physical_bytes;
     let top_children = children
@@ -107,6 +110,7 @@ pub(crate) fn write_scan_json(
     let payload = ScanPayload {
         root_path: tree.root_path.display().to_string(),
         saved_scan_id,
+        sync_mode: sync_mode.as_str(),
         stats: &tree.stats,
         top_children,
     };

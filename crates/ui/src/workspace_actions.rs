@@ -79,7 +79,7 @@ impl WorkspaceView {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| match res {
-                    Ok(Some(path)) => view.start_scan_path(path, cx),
+                    Ok(Some(path)) => view.open_root_smart(path, cx),
                     Ok(None) => {}
                     Err(err) => view.show_toast(err.to_string(), true, cx),
                 });

@@ -2,6 +2,7 @@
 
 mod actions;
 mod fallback;
+mod fsevents_types;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -13,6 +14,7 @@ pub use actions::{
     move_to_trash, open_full_disk_access_settings, pick_folder_dialog, preview_quick_look,
     reveal_in_file_manager,
 };
+pub use fsevents_types::{FsDirtyDir, FsEventCursor, FsReplayResult, FsWatchBatch, FsWatcher};
 
 /// Metadata for a single directory entry returned by [`read_dir_entries`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +133,56 @@ pub fn check_full_disk_access() -> FullDiskAccessStatus {
     #[cfg(not(target_os = "macos"))]
     {
         FullDiskAccessStatus::NotApplicable
+    }
+}
+
+/// Captures the current OS filesystem event cursor for `root` (macOS `FSEvents` only).
+#[must_use]
+pub fn current_fsevent_cursor(root: &Path) -> Option<FsEventCursor> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::fsevents::current_fsevent_cursor(root)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = root;
+        None
+    }
+}
+
+/// Replays historical filesystem changes under `root` since `since` (macOS `FSEvents` only).
+#[must_use]
+pub fn collect_fsevents_since(root: &Path, since: FsEventCursor) -> FsReplayResult {
+    #[cfg(target_os = "macos")]
+    {
+        macos::fsevents::collect_fsevents_since(root, since)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (root, since);
+        FsReplayResult::Unavailable
+    }
+}
+
+/// Starts a live OS filesystem watcher under `root`, invoking `on_batch` on changes.
+///
+/// Returns `None` on platforms without native watcher support or if stream creation fails.
+#[must_use]
+#[cfg_attr(not(target_os = "macos"), allow(clippy::needless_pass_by_value))]
+pub fn start_fs_watcher(
+    root: &Path,
+    since_event_id: Option<u64>,
+    on_batch: impl Fn(FsWatchBatch) + Send + Sync + 'static,
+) -> Option<FsWatcher> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::fsevents::start_fs_watcher(root, since_event_id, Box::new(on_batch))
+            .map(FsWatcher::from_macos)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (root, since_event_id, on_batch);
+        None
     }
 }
 

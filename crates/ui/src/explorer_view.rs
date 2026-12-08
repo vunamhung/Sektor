@@ -37,7 +37,7 @@ pub fn render_explorer(
     let main_body = render_main_split(view, list_pane, colors);
 
     root.child(render_top_controls(tree, view, colors, cx))
-        .child(render_stats_strip(tree, unit, colors))
+        .child(render_stats_strip(tree, unit, &view.live.status, colors))
         .child(view.search_input.clone())
         .child(main_body)
 }
@@ -102,7 +102,7 @@ fn render_onboarding(
                 colors,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.start_scan_path(home_path.clone(), cx);
+                this.open_root_smart(home_path.clone(), cx);
             })),
         );
     }
@@ -116,7 +116,7 @@ fn render_onboarding(
                 false,
                 colors,
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.start_scan_path(mount.clone(), cx))),
+            .on_click(cx.listener(move |this, _, _, cx| this.open_root_smart(mount.clone(), cx))),
         );
     }
     actions = actions.child(

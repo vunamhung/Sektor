@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use sektor_core::{CoreError, ScanTree, pack_tree};
-use sektor_platform::volume_for_path;
+use sektor_core::{CoreError, IndexMeta, ScanTree, pack_tree};
+use sektor_platform::{FsEventCursor, current_fsevent_cursor, volume_for_path};
 
 use crate::runtime::AsyncRuntime;
 use crate::scanner_context::WalkContext;
@@ -24,7 +24,10 @@ pub enum ScanEvent {
         progress_ratio: f32,
         current_path: String,
     },
-    Completed(Arc<ScanTree>),
+    Completed {
+        tree: Arc<ScanTree>,
+        cursor: Option<FsEventCursor>,
+    },
     Failed(CoreError),
 }
 
@@ -50,8 +53,11 @@ pub fn start_scan(root: PathBuf, runtime: &AsyncRuntime) -> ScanHandle {
     let cancel_bg = Arc::clone(&cancel);
 
     runtime.spawn_blocking(move || {
-        let terminal = match scan_blocking(&root, &cancel_bg, Some(&tx)) {
-            Ok(tree) => ScanEvent::Completed(Arc::new(tree)),
+        let terminal = match scan_blocking_with_cursor(&root, &cancel_bg, Some(&tx)) {
+            Ok((tree, cursor)) => ScanEvent::Completed {
+                tree: Arc::new(tree),
+                cursor,
+            },
             Err(err) => ScanEvent::Failed(err),
         };
         let _ = tx.send_blocking(terminal);
@@ -66,20 +72,23 @@ pub fn scan_blocking(
     cancel: &AtomicBool,
     progress_tx: Option<&async_channel::Sender<ScanEvent>>,
 ) -> Result<ScanTree, CoreError> {
+    scan_blocking_with_cursor(root, cancel, progress_tx).map(|(tree, _)| tree)
+}
+
+/// Synchronously scans `root` and captures the pre-scan OS event cursor when available.
+pub fn scan_blocking_with_cursor(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress_tx: Option<&async_channel::Sender<ScanEvent>>,
+) -> Result<(ScanTree, Option<FsEventCursor>), CoreError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(CoreError::Canceled);
     }
 
     let started = Instant::now();
     let (root_path, root_modified) = validate_and_resolve_root(root)?;
-
-    let threads = std::thread::available_parallelism().map_or(8, |n| n.get().clamp(4, 12));
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .stack_size(WORKER_STACK_BYTES)
-        .thread_name(|idx| format!("sektor-scan-{idx}"))
-        .build()
-        .map_err(|err| CoreError::Scan(format!("failed to create scan thread pool: {err}")))?;
+    let cursor = current_fsevent_cursor(&root_path);
+    let pool = build_scan_pool()?;
 
     let ctx = WalkContext::new(&root_path, cancel, progress_tx);
     let raw_root = pool.install(|| walk_root(&ctx, &root_path, root_modified))?;
@@ -92,7 +101,33 @@ pub fn scan_blocking(
     let mut tree = pack_tree(root_path, raw_root, stats);
     attach_volume_stats(&mut tree);
     tree.stats.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(tree)
+    Ok((tree, cursor))
+}
+
+/// Builds persistence metadata stamped with the current Unix epoch and optional event cursor.
+#[must_use]
+pub fn make_index_meta(cursor: Option<FsEventCursor>) -> IndexMeta {
+    let saved_at_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    let cursor = cursor.unwrap_or_default();
+    IndexMeta {
+        saved_at_epoch,
+        fsevent_id: cursor.event_id,
+        stream_uuid: cursor.stream_uuid,
+    }
+}
+
+pub(crate) fn build_scan_pool() -> Result<rayon::ThreadPool, CoreError> {
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get().clamp(4, 12));
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(WORKER_STACK_BYTES)
+        .thread_name(|idx| format!("sektor-scan-{idx}"))
+        .build()
+        .map_err(|err| CoreError::Scan(format!("failed to create scan thread pool: {err}")))
 }
 
 fn validate_and_resolve_root(root: &Path) -> Result<(PathBuf, i64), CoreError> {
@@ -122,7 +157,7 @@ fn validate_and_resolve_root(root: &Path) -> Result<(PathBuf, i64), CoreError> {
     Ok((resolved, modified_epoch))
 }
 
-fn attach_volume_stats(tree: &mut ScanTree) {
+pub(crate) fn attach_volume_stats(tree: &mut ScanTree) {
     let Some(vol) = volume_for_path(&tree.root_path) else {
         return;
     };

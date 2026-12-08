@@ -1,6 +1,7 @@
 mod commands;
 mod json_output;
 mod output;
+mod scan_sync;
 mod table;
 
 #[cfg(test)]
@@ -59,9 +60,13 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 20)]
         top: usize,
 
-        /// Persist the scan snapshot to the shared SQLite database.
+        /// Persist the scan snapshot to the shared SQLite database and binary index cache.
         #[arg(long)]
         save: bool,
+
+        /// Reuse the cached binary index and incrementally patch changed directories.
+        #[arg(short = 'i', long)]
+        incremental: bool,
     },
 
     /// Detect reclaimable developer and AI storage bloat.
@@ -126,10 +131,16 @@ mod tests {
     fn test_parse_scan_defaults_and_options() {
         let default_cli = Cli::try_parse_from(["sektor-cli", "scan"]).expect("parse scan");
         match default_cli.command {
-            Command::Scan { path, top, save } => {
+            Command::Scan {
+                path,
+                top,
+                save,
+                incremental,
+            } => {
                 assert_eq!(path, PathBuf::from("."));
                 assert_eq!(top, 20);
                 assert!(!save);
+                assert!(!incremental);
             }
             other => panic!("expected scan command, got {other:?}"),
         }
@@ -148,12 +159,31 @@ mod tests {
         assert!(custom.binary);
         assert!(custom.json);
         match custom.command {
-            Command::Scan { path, top, save } => {
+            Command::Scan {
+                path,
+                top,
+                save,
+                incremental,
+            } => {
                 assert_eq!(path, PathBuf::from("/tmp/project"));
                 assert_eq!(top, 5);
                 assert!(save);
+                assert!(!incremental);
             }
             other => panic!("expected scan command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_scan_incremental_long_and_short_flags() {
+        for flag in ["--incremental", "-i"] {
+            let cli = Cli::try_parse_from(["sektor-cli", "scan", "/tmp", flag])
+                .expect("parse incremental scan");
+            assert!(matches!(
+                cli.command,
+                Command::Scan { ref path, top: 20, save: false, incremental: true }
+                    if path == std::path::Path::new("/tmp")
+            ));
         }
     }
 

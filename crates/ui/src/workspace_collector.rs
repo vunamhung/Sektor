@@ -153,6 +153,7 @@ impl WorkspaceView {
             Err(_) => {
                 let _ = this.update(cx, |view, cx| {
                     view.trashing = false;
+                    view.flush_pending_resync(cx);
                     view.show_toast("Trash operation interrupted".to_owned(), true, cx);
                 });
             }
@@ -212,20 +213,23 @@ impl WorkspaceView {
                             view.tree = Some(new_tree);
                             view.reconcile_after_delete(cx);
                         }
+                        view.flush_pending_resync(cx);
                         view.show_toast(msg, has_err, cx);
                     });
                 })
                 .detach();
                 return;
             }
+            self.trashing = false;
             self.reconcile_after_delete(cx);
         }
-
         self.trashing = false;
+        self.flush_pending_resync(cx);
         self.show_toast(msg, has_err, cx);
     }
 
     fn reconcile_after_delete(&mut self, cx: &mut Context<'_, Self>) {
+        self.tree_seq = self.tree_seq.wrapping_add(1);
         if let Some(tree) = self.tree.as_deref() {
             self.focused_node = find_live_ancestor(tree, self.focused_node);
             if self.hovered_node.is_some_and(|id| !is_node_live(tree, id)) {
@@ -235,7 +239,11 @@ impl WorkspaceView {
                 .retain(|f| is_node_live(tree, f.node_id));
             self.selected_bloat.retain(|id| is_node_live(tree, *id));
         }
+        if self.tree.is_some() {
+            self.schedule_index_save(cx);
+        }
         self.sync_visuals(cx);
         self.refresh_visible_entries(cx);
+        self.flush_pending_resync(cx);
     }
 }

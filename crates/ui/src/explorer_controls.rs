@@ -3,7 +3,8 @@ use gpui::{Context, Div, ParentElement as _, StatefulInteractiveElement as _, St
 use rust_i18n::t;
 use sektor_core::{ScanTree, SizeUnit, format_bytes, format_count};
 
-use crate::primitives::{ButtonVariant, button, stat_chip};
+use crate::live_state::LiveSyncStatus;
+use crate::primitives::{ButtonVariant, badge, button, stat_chip};
 use crate::state::{ExplorerMode, format_duration_ms};
 use crate::theme::ThemeColors;
 use crate::workspace_view::WorkspaceView;
@@ -116,9 +117,14 @@ pub fn render_top_controls(
         .child(switcher)
 }
 
-/// Renders the summary metric chips strip for the active scan tree.
+/// Renders the summary metric chips strip and optional live sync status badge.
 #[must_use]
-pub fn render_stats_strip(tree: &ScanTree, unit: SizeUnit, colors: ThemeColors) -> Div {
+pub fn render_stats_strip(
+    tree: &ScanTree,
+    unit: SizeUnit,
+    live_status: &LiveSyncStatus,
+    colors: ThemeColors,
+) -> Div {
     let stats = &tree.stats;
     div()
         .flex()
@@ -151,4 +157,25 @@ pub fn render_stats_strip(tree: &ScanTree, unit: SizeUnit, colors: ThemeColors) 
                 colors,
             ))
         })
+        .when_some(live_status_badge(live_status, colors), |el, pill| {
+            el.child(pill)
+        })
+}
+
+fn live_status_badge(status: &LiveSyncStatus, colors: ThemeColors) -> Option<Div> {
+    match status {
+        LiveSyncStatus::Idle => None,
+        LiveSyncStatus::HydratedSyncing => Some(badge("Instant Cache · Syncing...", colors.accent)),
+        LiveSyncStatus::Patching { dirs } => {
+            let plural = if *dirs == 1 { "" } else { "s" };
+            Some(badge(
+                format!("Syncing {dirs} dir{plural}..."),
+                colors.accent,
+            ))
+        }
+        LiveSyncStatus::Live { detail } => {
+            Some(badge(format!("● Live · {detail}"), colors.success))
+        }
+        LiveSyncStatus::Cached => Some(badge("Instant Cache", colors.muted_foreground)),
+    }
 }

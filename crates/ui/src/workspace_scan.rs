@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui::Context;
 use sektor_core::{BloatFinding, CoreError, ScanTree, detect_bloat};
 use sektor_infra::{ScanEvent, start_scan};
-use sektor_platform::{check_full_disk_access, list_apfs_snapshots, list_volumes};
+use sektor_platform::{FsEventCursor, check_full_disk_access, list_apfs_snapshots, list_volumes};
 
 use crate::state::{ActiveSection, ScanProgress, build_direct_entries, estimate_expected_bytes};
 use crate::workspace_actions::{load_timeline_blocking, spawn_timeline_apply};
@@ -27,6 +27,7 @@ impl WorkspaceView {
         if let Some(prev) = self.active_scan.take() {
             prev.cancel();
         }
+        self.stop_live_watcher();
         self.scan_seq = self.scan_seq.wrapping_add(1);
         let seq = self.scan_seq;
         self.section = ActiveSection::Explorer;
@@ -64,7 +65,10 @@ impl WorkspaceView {
                             }
                         });
                     }
-                    ScanEvent::Completed(arc_tree) => {
+                    ScanEvent::Completed {
+                        tree: arc_tree,
+                        cursor,
+                    } => {
                         let current = this
                             .update(cx, |view, cx| {
                                 if view.scan_seq != seq {
@@ -83,12 +87,12 @@ impl WorkspaceView {
                         let (btx, brx) = async_channel::bounded(1);
                         runtime.spawn_blocking(move || {
                             let findings = detect_bloat(&arc_tree);
-                            let _ = btx.send_blocking((arc_tree, findings));
+                            let _ = btx.send_blocking((arc_tree, cursor, findings));
                         });
                         match brx.recv().await {
-                            Ok((arc_tree, findings)) => {
+                            Ok((arc_tree, cursor, findings)) => {
                                 let _ = this.update(cx, |v, cx| {
-                                    v.finish_scan(seq, arc_tree, findings, cx);
+                                    v.finish_scan(seq, arc_tree, cursor, findings, cx);
                                 });
                             }
                             Err(_) => {
@@ -135,6 +139,7 @@ impl WorkspaceView {
         &mut self,
         seq: u64,
         arc_tree: Arc<ScanTree>,
+        cursor: Option<FsEventCursor>,
         findings: Vec<BloatFinding>,
         cx: &mut Context<'_, Self>,
     ) {
@@ -160,6 +165,9 @@ impl WorkspaceView {
 
         self.config.last_root = Some(root_str.clone());
         self.save_config_async();
+        self.live.latest_cursor = cursor;
+        self.persist_index_now(Arc::clone(&arc_tree), cursor);
+        self.start_live_watcher_for(arc_tree.root_path.clone(), cursor, cx);
         cx.notify();
 
         self.timeline_seq = self.timeline_seq.wrapping_add(1);

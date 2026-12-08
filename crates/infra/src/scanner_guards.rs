@@ -98,6 +98,15 @@ impl MountGuard {
     pub(crate) fn allows_entry_dev(&self, dir_path: &Path, dev: u64, in_firmlink: bool) -> bool {
         self.should_descend(dir_path, dev, in_firmlink).0
     }
+
+    /// Returns `true` when scanning `/` and `abs_path` equals or resides inside a firmlink.
+    pub(crate) fn is_inside_firmlink(&self, abs_path: &Path) -> bool {
+        self.is_root_scan
+            && self
+                .firmlinks
+                .iter()
+                .any(|firmlink| abs_path.starts_with(firmlink))
+    }
 }
 
 fn is_skipped_root_mount(path: &Path) -> bool {
@@ -162,6 +171,10 @@ mod tests {
             guard.should_descend(Path::new("/other_data_mount"), 20, false),
             (false, false)
         );
+        assert!(guard.is_inside_firmlink(Path::new("/Users")));
+        assert!(guard.is_inside_firmlink(Path::new("/Users/alice/Desktop")));
+        assert!(!guard.is_inside_firmlink(Path::new("/System")));
+        assert!(!guard.is_inside_firmlink(Path::new("/Users2/alice")));
     }
 
     #[test]
@@ -169,9 +182,11 @@ mod tests {
         let guard = MountGuard {
             root_dev: Some(20),
             is_root_scan: false,
-            firmlinks: HashSet::new(),
+            firmlinks: [PathBuf::from("/Users")].into_iter().collect(),
             data_dev: None,
         };
+
+        assert!(!guard.is_inside_firmlink(Path::new("/Users/alice")));
 
         assert_eq!(
             guard.should_descend(Path::new("/Users/alice/docs"), 20, false),

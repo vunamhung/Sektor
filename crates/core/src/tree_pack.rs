@@ -128,15 +128,7 @@ fn push_node(
     nodes: &mut Vec<FileNode>,
     names: &mut String,
 ) -> usize {
-    let name_offset = u32::try_from(names.len()).unwrap_or(u32::MAX);
-    let max_len = usize::from(u16::MAX);
-    let mut end = raw.name.len().min(max_len);
-    while end > 0 && !raw.name.is_char_boundary(end) {
-        end -= 1;
-    }
-    let truncated = &raw.name[..end];
-    names.push_str(truncated);
-    let name_len = u16::try_from(truncated.len()).unwrap_or(u16::MAX);
+    let (name_offset, name_len) = push_name(&raw.name, names);
     let idx = nodes.len();
     nodes.push(FileNode {
         parent,
@@ -157,7 +149,20 @@ fn push_node(
     idx
 }
 
-fn dominant_category(cat_bytes: &[u64; 8]) -> FileCategory {
+pub(crate) fn push_name(name: &str, names: &mut String) -> (u32, u16) {
+    let name_offset = u32::try_from(names.len()).unwrap_or(u32::MAX);
+    let max_len = usize::from(u16::MAX);
+    let mut end = name.len().min(max_len);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = &name[..end];
+    names.push_str(truncated);
+    let name_len = u16::try_from(truncated.len()).unwrap_or(u16::MAX);
+    (name_offset, name_len)
+}
+
+pub(crate) fn dominant_category(cat_bytes: &[u64; 8]) -> FileCategory {
     let variants = [
         FileCategory::Code,
         FileCategory::Media,

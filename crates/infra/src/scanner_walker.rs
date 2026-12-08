@@ -37,6 +37,23 @@ pub(crate) fn walk_root(
         .ok_or_else(|| CoreError::Scan(format!("failed to scan root {}", root_path.display())))
 }
 
+pub(crate) fn walk_subtree(
+    ctx: &WalkContext<'_>,
+    path: &Path,
+    name: String,
+    modified_epoch: i64,
+    in_firmlink: bool,
+) -> Result<Option<RawTreeNode>, CoreError> {
+    let target = DirTarget {
+        path: path.to_path_buf(),
+        name,
+        modified_epoch,
+        in_firmlink,
+        weight: 0,
+    };
+    walk_dir(ctx, target, false)
+}
+
 fn walk_dir(
     ctx: &WalkContext<'_>,
     target: DirTarget,

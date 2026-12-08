@@ -211,3 +211,24 @@ pub fn stat_chip(
         .child(label_el)
         .child(value_el)
 }
+
+/// Builds a floating toast notification pill positioned above the bottom collector bar.
+pub fn toast_overlay(message: impl Into<SharedString>, is_err: bool, colors: ThemeColors) -> Div {
+    let bg = if is_err {
+        colors.danger
+    } else {
+        colors.success
+    };
+    div()
+        .absolute()
+        .bottom(px(58.0))
+        .right(px(16.0))
+        .max_w(px(460.0))
+        .px_4()
+        .py_2()
+        .rounded_md()
+        .bg(bg)
+        .text_sm()
+        .text_color(colors.accent_foreground)
+        .child(message.into())
+}

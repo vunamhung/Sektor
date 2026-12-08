@@ -9,7 +9,7 @@ use anyhow::Context as _;
 use gpui::{
     AppContext as _, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use sektor_infra::{AsyncRuntime, ConfigStore, Database, init_logging};
+use sektor_infra::{AsyncRuntime, ConfigStore, Database, IndexStore, init_logging};
 use sektor_ui::{EmbeddedAssets, WorkspaceView, apply_theme, init_i18n};
 
 use crate::tray::{SystemTray, TrayAction};
@@ -44,6 +44,7 @@ fn run() -> anyhow::Result<()> {
     init_i18n(&config.locale);
 
     let db = Database::open(&base_data.join("app.db")).context("failed to open sqlite database")?;
+    let index_store = IndexStore::new(base_data.join("indexes"));
     let runtime = AsyncRuntime::new().context("failed to start async runtime")?;
 
     let initial_theme = config.theme;
@@ -76,6 +77,8 @@ fn run() -> anyhow::Result<()> {
                         config.clone(),
                         config_store.clone(),
                         db.clone(),
+                        index_store.clone(),
+                        base_data.clone(),
                         runtime.clone(),
                         window,
                         cx,

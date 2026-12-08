@@ -107,7 +107,7 @@ fn render_volume_card(
         .flex()
         .flex_col()
         .gap_1()
-        .on_click(cx.listener(move |this, _, _, cx| this.start_scan_path(mount.clone(), cx)))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_root_smart(mount.clone(), cx)))
         .child(
             div()
                 .w_full()

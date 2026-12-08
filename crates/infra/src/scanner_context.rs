@@ -70,6 +70,10 @@ impl<'a> WalkContext<'a> {
         self.guard.allows_entry_dev(dir_path, dev, in_firmlink)
     }
 
+    pub(crate) fn is_inside_firmlink(&self, abs_path: &Path) -> bool {
+        self.guard.is_inside_firmlink(abs_path)
+    }
+
     pub(crate) fn record_dir(&self, current_path: &Path) {
         self.counters.dirs.fetch_add(1, Ordering::Relaxed);
         self.maybe_emit_progress(current_path);

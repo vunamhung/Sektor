@@ -7,6 +7,7 @@ use sektor_core::{
     format_unix_timestamp, saturating_signed_diff,
 };
 
+use crate::commands::ScanSyncMode;
 use crate::json_output;
 use crate::table::{
     Align::{Left, Right},
@@ -59,12 +60,13 @@ pub(crate) fn write_scan(
     tree: &ScanTree,
     top: usize,
     saved_scan_id: Option<i64>,
+    sync_mode: ScanSyncMode,
     unit: SizeUnit,
     json: bool,
 ) -> anyhow::Result<()> {
     let children = collect_top_children(tree, top);
     if json {
-        return json_output::write_scan_json(out, tree, &children, saved_scan_id);
+        return json_output::write_scan_json(out, tree, &children, saved_scan_id, sync_mode);
     }
 
     let s = &tree.stats;
@@ -86,6 +88,9 @@ pub(crate) fn write_scan(
     writeln!(out, "Permission Denied: {perm_denied}")?;
     if let Some(scan_id) = saved_scan_id {
         writeln!(out, "Saved Snapshot:    #{scan_id}")?;
+    }
+    if sync_mode != ScanSyncMode::Full {
+        writeln!(out, "Index Sync:        {}", sync_mode.label())?;
     }
     writeln!(out)?;
 

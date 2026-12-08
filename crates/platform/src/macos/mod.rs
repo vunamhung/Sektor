@@ -2,6 +2,11 @@
 
 pub(crate) mod apfs;
 pub(crate) mod attr_parse;
+pub(crate) mod fsevents;
+pub(crate) mod fsevents_ffi;
+pub(crate) mod fsevents_stream;
+#[cfg(test)]
+mod fsevents_tests;
 pub(crate) mod scanner;
 pub(crate) mod volumes;
 

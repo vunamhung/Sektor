@@ -6,6 +6,7 @@ use sektor_core::{
     pack_tree,
 };
 
+use crate::commands::ScanSyncMode;
 use crate::output::{write_bloat, write_diff, write_scan, write_volumes};
 use crate::table::summarize_bloat_safety;
 
@@ -179,13 +180,15 @@ fn test_volumes_table_output_and_empty_state() {
 fn test_scan_table_binary_output() {
     let tree = sample_tree();
     let mut buf = Vec::new();
-    write_scan(&mut buf, &tree, 1, Some(7), SizeUnit::Binary, false).expect("scan table");
+    let mode = ScanSyncMode::Full;
+    write_scan(&mut buf, &tree, 1, Some(7), mode, SizeUnit::Binary, false).expect("scan table");
     let text = String::from_utf8(buf).expect("utf8");
     assert!(text.contains("Root:              /Users/dev/project"));
     assert!(text.contains("Duration:          42 ms"));
     assert!(text.contains("Hidden Space:"));
     assert!(text.contains("Permission Denied: 1"));
     assert!(text.contains("Saved Snapshot:    #7"));
+    assert!(!text.contains("Index Sync:"));
     assert!(text.contains("1.00 MiB") && text.contains("target") && !text.contains("clip.mp4"));
 }
 

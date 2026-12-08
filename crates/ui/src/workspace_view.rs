@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -6,17 +7,18 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, px,
+    div,
 };
 use rust_i18n::t;
 use sektor_core::{AppConfig, BloatFinding, FullDiskAccessStatus, NodeId, ScanTree, VolumeInfo};
-use sektor_infra::{AsyncRuntime, ConfigStore, Database, ScanHandle};
+use sektor_infra::{AsyncRuntime, ConfigStore, Database, IndexStore, ScanHandle};
 
 use crate::cleanup_view::render_cleanup;
 use crate::collector_bar::render_collector_bar;
 use crate::command_palette::render_command_palette;
 use crate::explorer_view::render_explorer;
-use crate::primitives::{ButtonVariant, button};
+use crate::live_state::LiveIndexContext;
+use crate::primitives::{ButtonVariant, button, toast_overlay};
 use crate::settings_view::render_settings;
 use crate::sidebar::render_sidebar;
 use crate::state::{
@@ -65,15 +67,19 @@ pub struct WorkspaceView {
     pub(crate) trashing: bool,
     pub(crate) toast_seq: u64,
     pub(crate) toast: Option<(String, bool)>,
+    pub(crate) live: LiveIndexContext,
     _subscriptions: Vec<Subscription>,
 }
 
 impl WorkspaceView {
     /// Constructs the Sektor workspace view and kicks off initial off-thread volume & history loads.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: AppConfig,
         config_store: ConfigStore,
         db: Database,
+        index_store: IndexStore,
+        app_data_dir: PathBuf,
         runtime: AsyncRuntime,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -122,10 +128,14 @@ impl WorkspaceView {
             trashing: false,
             toast_seq: 0,
             toast: None,
+            live: LiveIndexContext::new(index_store, app_data_dir),
             _subscriptions: subs,
         };
         view.load_system_info(cx);
         view.refresh_timeline(None, cx);
+        if let Some(last) = view.config.last_root.as_deref().filter(|s| !s.is_empty()) {
+            view.auto_hydrate_startup(PathBuf::from(last), cx);
+        }
         view
     }
 
@@ -226,25 +236,7 @@ impl Render for WorkspaceView {
             )
             .when(self.palette_open, |el| el.child(render_command_palette(cx)))
             .when_some(self.toast.as_ref(), |el, (msg, is_err)| {
-                let bg = if *is_err {
-                    colors.danger
-                } else {
-                    colors.success
-                };
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom(px(58.0))
-                        .right(px(16.0))
-                        .max_w(px(460.0))
-                        .px_4()
-                        .py_2()
-                        .rounded_md()
-                        .bg(bg)
-                        .text_sm()
-                        .text_color(colors.accent_foreground)
-                        .child(msg.clone()),
-                )
+                el.child(toast_overlay(msg.clone(), *is_err, colors))
             })
     }
 }
