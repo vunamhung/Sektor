@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-const MIN_WINDOW_WIDTH: f32 = 640.0;
-const MIN_WINDOW_HEIGHT: f32 = 480.0;
-const DEFAULT_WINDOW_WIDTH: f32 = 1120.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 720.0;
+const MIN_WINDOW_WIDTH: f32 = 860.0;
+const MIN_WINDOW_HEIGHT: f32 = 560.0;
+const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
 
 /// User-selected application theme mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +13,15 @@ pub enum ThemePreference {
     System,
     Light,
     Dark,
+}
+
+/// Byte formatting base matching macOS Finder (decimal) or technical tools (binary).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SizeUnit {
+    #[default]
+    Decimal,
+    Binary,
 }
 
 /// Persisted window dimensions.
@@ -54,16 +63,20 @@ impl WindowGeometry {
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemePreference,
+    pub size_unit: SizeUnit,
     pub locale: String,
     pub window: WindowGeometry,
+    pub last_root: Option<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemePreference::default(),
+            size_unit: SizeUnit::default(),
             locale: "en".to_owned(),
             window: WindowGeometry::default(),
+            last_root: None,
         }
     }
 }
@@ -87,6 +100,7 @@ mod tests {
     fn test_app_config_default_values() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.theme, ThemePreference::System);
+        assert_eq!(cfg.size_unit, SizeUnit::Decimal);
         assert_eq!(cfg.locale, "en");
     }
 }

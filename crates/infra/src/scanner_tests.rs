@@ -1,0 +1,139 @@
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sektor_core::CoreError;
+
+use super::{ScanEvent, scan_blocking, start_scan};
+use crate::runtime::AsyncRuntime;
+
+#[test]
+fn test_scan_blocking_validates_target_and_cancel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("does-not-exist");
+    let cancel = AtomicBool::new(false);
+    assert!(matches!(
+        scan_blocking(&missing, &cancel, None),
+        Err(CoreError::NotFound(_))
+    ));
+
+    let file_path = dir.path().join("plain.txt");
+    fs::write(&file_path, b"hello").expect("write file");
+    assert!(matches!(
+        scan_blocking(&file_path, &cancel, None),
+        Err(CoreError::Validation(_))
+    ));
+
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        scan_blocking(dir.path(), &cancel, None).expect_err("canceled"),
+        CoreError::Canceled
+    );
+}
+
+#[test]
+fn test_scan_blocking_dedups_hardlinks_and_skips_symlink_cycles() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sub = dir.path().join("nested");
+    fs::create_dir(&sub).expect("create subdir");
+
+    let payload = vec![b'a'; 16_384];
+    let original = sub.join("origin.bin");
+    let linked = dir.path().join("hardlink.bin");
+    fs::write(&original, &payload).expect("write payload");
+    fs::hard_link(&original, &linked).expect("create hard link");
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path(), sub.join("loop_link")).expect("create symlink");
+    #[cfg(unix)]
+    let symlink_logical = u64::try_from(dir.path().as_os_str().len()).unwrap_or(0);
+    #[cfg(not(unix))]
+    let symlink_logical = 0u64;
+
+    let cancel = AtomicBool::new(false);
+    let (tx, rx) = async_channel::bounded(16);
+    let tree = scan_blocking(dir.path(), &cancel, Some(&tx)).expect("scan tempdir");
+    drop(tx);
+
+    let mut progress_count = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, ScanEvent::Progress { .. }) {
+            progress_count += 1;
+        }
+    }
+    assert!(progress_count >= 1);
+    assert_eq!(tree.stats.file_count, 2);
+    assert_eq!(tree.stats.dir_count, 2);
+    assert_eq!(tree.stats.total_logical_bytes, 32_768 + symlink_logical);
+    assert!(tree.stats.total_physical_bytes > 0);
+    #[cfg(unix)]
+    {
+        assert_eq!(tree.stats.hardlink_deduped_count, 1);
+        assert!(tree.stats.hardlink_saved_bytes > 0);
+        assert!(tree.stats.total_physical_bytes >= 16_384);
+        assert_eq!(
+            tree.stats.total_physical_bytes,
+            tree.stats.hardlink_saved_bytes
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(tree.stats.hardlink_deduped_count, 0);
+        assert_eq!(tree.stats.hardlink_saved_bytes, 0);
+        assert_eq!(tree.stats.total_physical_bytes, 32_768);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_scan_blocking_records_permission_denied_subdirs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).expect("create locked dir");
+    fs::write(locked.join("secret.txt"), b"hidden").expect("write secret");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+    let is_actually_blocked = fs::read_dir(&locked).is_err();
+    let cancel = AtomicBool::new(false);
+    let result = scan_blocking(dir.path(), &cancel, None);
+
+    // Restore permissions before asserting so tempdir cleanup always succeeds.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("restore chmod");
+
+    let tree = result.expect("scan should succeed despite locked subdir");
+    if is_actually_blocked {
+        assert_eq!(tree.stats.permission_denied_count, 1);
+        let locked_id = tree
+            .child_ids(tree.root_id())
+            .find(|&id| tree.name(id) == "locked")
+            .expect("locked node should exist");
+        assert!(tree.node(locked_id).is_some_and(|n| n.permission_denied));
+    }
+}
+
+#[test]
+fn test_start_scan_emits_completed_event_and_handle_cancel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("sample.txt"), b"sektor").expect("write file");
+
+    let rt = AsyncRuntime::new().expect("build runtime");
+    let handle = start_scan(dir.path().to_path_buf(), &rt);
+
+    let mut completed = None;
+    while let Ok(event) = handle.rx.recv_blocking() {
+        match event {
+            ScanEvent::Progress { .. } => {}
+            ScanEvent::Completed(tree) => {
+                completed = Some(tree);
+                break;
+            }
+            ScanEvent::Failed(err) => panic!("unexpected scan failure: {err}"),
+        }
+    }
+
+    let tree = completed.expect("should emit Completed event");
+    assert_eq!(tree.stats.file_count, 1);
+    assert_eq!(tree.stats.total_logical_bytes, 6);
+    handle.cancel();
+}

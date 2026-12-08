@@ -1,40 +1,49 @@
-# Rust + GPUI Desktop Boilerplate
+# Sektor
 
-A production-ready **Rust + GPUI** desktop application template designed for maximum runtime speed (120 FPS GPU rendering), minimal binary footprint, fast incremental builds, and clean multi-crate architecture.
+Blazing-fast, GPU-accelerated disk space analyzer and storage intelligence tool built with **Rust + GPUI**.
 
 ## Highlights
 
-- **Pure GPU-Accelerated UI (`gpui`):** Native Metal (macOS), Vulkan/Wayland/X11 (Linux), and DirectX (Windows) rendering with zero component-kit bloat—custom light/dark theme tokens, `TextInput`, `uniform_list` virtualization, command palette (`Cmd/Ctrl+K`), and toast notifications.
-- **High-Performance Runtime:** `mimalloc` global allocator, `parking_lot` mutexes, `nucleo-matcher` fuzzy search, `jiff` timestamps, and OS system tray (`tray-icon`).
-- **Clean 4-Crate Workspace:**
-  - `crates/core` (`app-core`): Pure domain models, validation, config types, fuzzy search, timestamp formatting, and `thiserror` errors (zero GPUI dependency for instant unit tests).
-  - `crates/infra` (`app-infra`): Atomic TOML config persistence (`dirs`), SQLite (`rusqlite` bundled) with `PRAGMA user_version` migrations, rotating file logs (`tracing`), and a Tokio background runtime (`spawn_blocking` + `async-channel`).
-  - `crates/ui` (`app-ui`): Pure GPUI theme system, UI primitives, `rust-i18n` localization, `rust-embed` asset loading, and views.
-  - `crates/app` (`rust-boilerplate`): Binary entrypoint, `mimalloc` global allocator, OS system tray, panic/crash hook, and window lifecycle.
-- **Tuned Cargo Profiles:** Dependencies compile with `opt-level = 2` in `dev` for smooth 120 FPS scrolling while keeping workspace crates at `opt-level = 0` for fast incremental rebuilds. Includes `release` (`lto = "thin"`) and `dist` (`lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`).
-- **Strict Quality Gates:** `unsafe_code = "deny"`, `clippy::pedantic`, `unwrap_used = "deny"`, `cargo-deny` (`deny.toml`), `justfile` recipes, and cross-platform GitHub Actions CI/CD.
+- **Native-Speed Parallel Scanning:** Direct macOS `getattrlistbulk(2)` bulk traversal on a bounded `rayon` work-stealing pool into a compact flat Arena Tree (~48 bytes/node), with 64-shard hard-link deduplication, APFS firmlink awareness (`/usr/share/firmlinks`), and zero symlink loops. Cross-platform `std::fs` fallback on Linux and Windows.
+- **120 FPS Pure-GPUI Visualizations:** Native Metal (macOS), Vulkan/Wayland/X11 (Linux), and DirectX (Windows) rendering with interactive **Sunburst**, **Squarified Treemap**, and virtualized **File List** (`uniform_list`), synchronized with breadcrumb drill-down and non-blocking subtree fuzzy search (`nucleo-matcher`).
+- **Dev & AI Bloat Intelligence:** Deterministic rule engine identifying reclaimable caches and weights (`node_modules`, Xcode `DerivedData`/Simulators, Cargo `target/`, Docker/OrbStack VM disks, Homebrew, Python `.venv`/pip/uv, Ollama/HuggingFace/LM Studio models) with safety tiers (`Safe`, `Caution`, `Review`).
+- **Storage Timeline & Growth Diff:** Persists scan summaries and top directory snapshots in SQLite (`WAL` mode) so repeat scans immediately show what grew (`+Δ` bytes).
+- **Safe Collector & System Tray:** Stage items from Explorer or Smart Cleanup and safely move them to the OS Trash (`trash`), updating the in-memory tree immediately without rescanning.
+- **Companion Headless CLI (`sektor-cli`):** Shares the exact same `sektor-core`, `sektor-platform`, and `sektor-infra` crates with zero GPUI dependency (`volumes`, `scan`, `bloat`, `diff`, plus `--json` and `--binary`).
+
+## Workspace Architecture
+
+Strict unidirectional dependency flow (`gpui` never enters `core`, `platform`, `infra`, or `cli`):
+
+```text
+crates/core      Pure domain models, Arena ScanTree, bloat rules, snapshot diff, Sunburst/Treemap math
+crates/platform  Isolated OS adapter (macOS getattrlistbulk, getfsstat, APFS snapshots, FDA, Trash/Reveal/QuickLook)
+crates/infra     Rayon parallel scanner, streaming progress/cancel, SQLite WAL history & diff, TOML config, tracing
+crates/ui        Pure GPUI 0.2.2 views, Sunburst/Treemap canvases, theme, command palette, Collector bar
+crates/app       `sektor` GUI binary (mimalloc, system tray with live free-space tooltip, panic hook)
+crates/cli       `sektor-cli` headless binary
+```
 
 ## Quickstart
 
 ```bash
-# Run the desktop app in dev mode
+# Run the desktop app in dev mode (dependencies compile with opt-level=2 for 120 FPS)
 just dev
 
-# Or with cargo directly
-cargo run -p rust-boilerplate
+# Run the companion CLI
+just cli volumes
+just cli scan ~ --top 15 --save
+just cli bloat ~
+just cli diff ~
+
+# Verify formatting, strict clippy pedantic lints, and all workspace tests
+just lint
+just test
+
+# Build optimized release binaries or local macOS Sektor.app bundle
+just dist
+just bundle-macos
 ```
-
-### Common Commands (`justfile`)
-
-- `just check` — Type-check all workspace crates
-- `just test` — Run all unit tests
-- `just lint` — Verify `rustfmt` and strict `clippy -D warnings`
-- `just deny` — Audit licenses and advisories (`cargo-deny`)
-- `just dist` — Build size-optimized distribution binary
-
-## Using as a Template
-
-Click **Use this template** on GitHub, clone your new repository, and update `APP_ID` in `crates/app/src/main.rs` and package metadata in `Cargo.toml`.
 
 ## License
 

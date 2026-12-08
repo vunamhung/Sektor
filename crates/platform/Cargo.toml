@@ -1,0 +1,29 @@
+[package]
+name = "sektor-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints.rust]
+unsafe_code = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_precision_loss = "allow"
+
+[dependencies]
+libc.workspace = true
+sektor-core.workspace = true
+tracing.workspace = true
+trash.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

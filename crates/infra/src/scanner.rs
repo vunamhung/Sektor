@@ -1,0 +1,139 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
+
+use sektor_core::{CoreError, ScanTree, pack_tree};
+use sektor_platform::volume_for_path;
+
+use crate::runtime::AsyncRuntime;
+use crate::scanner_context::WalkContext;
+use crate::scanner_walker::walk_root;
+
+const EVENT_CHANNEL_CAPACITY: usize = 64;
+const WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Streaming progress and completion events emitted by a background filesystem scan.
+#[derive(Debug, Clone)]
+pub enum ScanEvent {
+    Progress {
+        files_scanned: u64,
+        dirs_scanned: u64,
+        bytes_scanned: u64,
+        current_path: String,
+    },
+    Completed(Arc<ScanTree>),
+    Failed(CoreError),
+}
+
+/// Handle to a running background scan supporting cancellation and event streaming.
+#[derive(Debug, Clone)]
+pub struct ScanHandle {
+    cancel: Arc<AtomicBool>,
+    pub rx: async_channel::Receiver<ScanEvent>,
+}
+
+impl ScanHandle {
+    /// Signals the background scan to stop as soon as possible.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Starts an asynchronous filesystem scan on `runtime` and returns a [`ScanHandle`].
+#[must_use]
+pub fn start_scan(root: PathBuf, runtime: &AsyncRuntime) -> ScanHandle {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = async_channel::bounded(EVENT_CHANNEL_CAPACITY);
+    let cancel_bg = Arc::clone(&cancel);
+
+    runtime.spawn_blocking(move || {
+        let terminal = match scan_blocking(&root, &cancel_bg, Some(&tx)) {
+            Ok(tree) => ScanEvent::Completed(Arc::new(tree)),
+            Err(err) => ScanEvent::Failed(err),
+        };
+        let _ = tx.send_blocking(terminal);
+    });
+
+    ScanHandle { cancel, rx }
+}
+
+/// Synchronously scans `root` using a bounded parallel thread pool and packs a [`ScanTree`].
+pub fn scan_blocking(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress_tx: Option<&async_channel::Sender<ScanEvent>>,
+) -> Result<ScanTree, CoreError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CoreError::Canceled);
+    }
+
+    let started = Instant::now();
+    let (root_path, root_modified) = validate_and_resolve_root(root)?;
+
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get().clamp(4, 12));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(WORKER_STACK_BYTES)
+        .thread_name(|idx| format!("sektor-scan-{idx}"))
+        .build()
+        .map_err(|err| CoreError::Scan(format!("failed to create scan thread pool: {err}")))?;
+
+    let ctx = WalkContext::new(&root_path, cancel, progress_tx);
+    let raw_root = pool.install(|| walk_root(&ctx, &root_path, root_modified))?;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CoreError::Canceled);
+    }
+
+    let stats = ctx.snapshot_stats();
+    let mut tree = pack_tree(root_path, raw_root, stats);
+    attach_volume_stats(&mut tree);
+    tree.stats.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(tree)
+}
+
+fn validate_and_resolve_root(root: &Path) -> Result<(PathBuf, i64), CoreError> {
+    let meta = std::fs::metadata(root).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CoreError::NotFound(format!("scan target does not exist: {}", root.display()))
+        } else {
+            CoreError::Scan(format!(
+                "failed to inspect scan target {}: {err}",
+                root.display()
+            ))
+        }
+    })?;
+    if !meta.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "scan target is not a directory: {}",
+            root.display()
+        )));
+    }
+    let modified_epoch = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    Ok((resolved, modified_epoch))
+}
+
+fn attach_volume_stats(tree: &mut ScanTree) {
+    let Some(vol) = volume_for_path(&tree.root_path) else {
+        return;
+    };
+    tree.stats.volume_total_bytes = Some(vol.total_bytes);
+    tree.stats.volume_free_bytes = Some(vol.available_bytes);
+    if tree.root_path == vol.mount_point {
+        tree.stats.hidden_space_bytes = Some(
+            vol.used_bytes
+                .saturating_sub(tree.stats.total_physical_bytes),
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "scanner_tests.rs"]
+mod tests;

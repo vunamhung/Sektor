@@ -6,16 +6,18 @@ mod tray;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
-use app_infra::{AsyncRuntime, ConfigStore, Database, init_logging};
-use app_ui::{EmbeddedAssets, WorkspaceView, apply_theme, init_i18n};
-use gpui::{AppContext as _, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    AppContext as _, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
+use sektor_infra::{AsyncRuntime, ConfigStore, Database, init_logging};
+use sektor_ui::{EmbeddedAssets, WorkspaceView, apply_theme, init_i18n};
 
 use crate::tray::{SystemTray, TrayAction};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const APP_ID: &str = "rust-boilerplate";
+const APP_ID: &str = "sektor";
 
 fn data_dir() -> PathBuf {
     dirs::data_local_dir()
@@ -35,7 +37,7 @@ fn run() -> anyhow::Result<()> {
         Ok(cfg) => cfg,
         Err(err) => {
             tracing::warn!(%err, "failed to load config; using defaults");
-            app_core::AppConfig::default()
+            sektor_core::AppConfig::default()
         }
     };
 
@@ -45,6 +47,7 @@ fn run() -> anyhow::Result<()> {
     let runtime = AsyncRuntime::new().context("failed to start async runtime")?;
 
     let initial_theme = config.theme;
+    let initial_unit = config.size_unit;
     let initial_window = config.window.clamped();
 
     Application::new()
@@ -59,6 +62,10 @@ fn run() -> anyhow::Result<()> {
             );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Sektor".into()),
+                    ..TitlebarOptions::default()
+                }),
                 ..WindowOptions::default()
             };
 
@@ -80,7 +87,7 @@ fn run() -> anyhow::Result<()> {
                 tracing::error!(?err, "failed to open main window");
             }
 
-            match SystemTray::new() {
+            match SystemTray::new(initial_unit) {
                 Ok((tray, tray_rx)) => {
                     cx.spawn(async move |cx| {
                         let _tray = tray;
@@ -88,6 +95,11 @@ fn run() -> anyhow::Result<()> {
                             match action {
                                 TrayAction::ShowWindow => {
                                     let _ = cx.update(|cx| cx.activate(true));
+                                }
+                                TrayAction::Rescan => {
+                                    if let Some(ref view) = view_entity {
+                                        let _ = view.update(cx, WorkspaceView::rescan_active);
+                                    }
                                 }
                                 TrayAction::ToggleTheme => {
                                     if let Some(ref view) = view_entity {

@@ -1,50 +1,75 @@
-use std::time::Duration;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
-use app_core::{
-    AppConfig, CoreError, NewNote, Note, ThemePreference, WindowGeometry, fuzzy_filter,
-};
-use app_infra::{AsyncRuntime, ConfigStore, Database};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px,
 };
 use rust_i18n::t;
+use sektor_core::{AppConfig, BloatFinding, FullDiskAccessStatus, NodeId, ScanTree, VolumeInfo};
+use sektor_infra::{AsyncRuntime, ConfigStore, Database, ScanHandle};
 
+use crate::cleanup_view::render_cleanup;
+use crate::collector_bar::render_collector_bar;
 use crate::command_palette::render_command_palette;
-use crate::panels::{render_notes, render_settings, render_sidebar};
+use crate::explorer_view::render_explorer;
 use crate::primitives::{ButtonVariant, button};
-use crate::text_input::{TextInput, TextInputEvent};
-use crate::theme::{apply_theme, next_theme_preference, theme};
+use crate::settings_view::render_settings;
+use crate::sidebar::render_sidebar;
+use crate::state::{
+    ActiveSection, CollectorItem, ExplorerMode, ListEntry, ScanProgress, TimelineState,
+};
+use crate::sunburst_canvas::SunburstView;
+use crate::text_input::TextInput;
+use crate::theme::{ThemeColors, theme};
+use crate::timeline_view::render_timeline;
+use crate::treemap_canvas::TreemapView;
+use crate::workspace_nav::wire_subscriptions;
 
-/// Active navigation section inside the main workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActiveSection {
-    Notes,
-    Settings,
-}
-
-/// Main desktop workspace view built with pure GPUI, async SQLite CRUD, and theme persistence.
+/// Main Sektor desktop workspace coordinating Explorer, Cleanup, Timeline, Settings, and Collector.
 pub struct WorkspaceView {
-    config: AppConfig,
-    config_store: ConfigStore,
-    db: Database,
-    runtime: AsyncRuntime,
-    focus_handle: FocusHandle,
-    section: ActiveSection,
-    palette_open: bool,
-    toast: Option<String>,
-    notes: Vec<Note>,
-    filtered_notes: Vec<Note>,
-    search_query: String,
-    note_input: Entity<TextInput>,
-    search_input: Entity<TextInput>,
+    pub(crate) config: AppConfig,
+    pub(crate) config_store: ConfigStore,
+    pub(crate) db: Database,
+    pub(crate) runtime: AsyncRuntime,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) section: ActiveSection,
+    pub(crate) explorer_mode: ExplorerMode,
+    pub(crate) volumes: Vec<VolumeInfo>,
+    pub(crate) fda_status: FullDiskAccessStatus,
+    pub(crate) apfs_snapshot_count: usize,
+    pub(crate) tree: Option<Arc<ScanTree>>,
+    pub(crate) focused_node: NodeId,
+    pub(crate) hovered_node: Option<NodeId>,
+    pub(crate) visible_entries: Vec<ListEntry>,
+    pub(crate) bloat_findings: Vec<BloatFinding>,
+    pub(crate) selected_bloat: HashSet<NodeId>,
+    pub(crate) timeline: TimelineState,
+    pub(crate) collector: Vec<CollectorItem>,
+    pub(crate) collector_expanded: bool,
+    pub(crate) active_scan: Option<ScanHandle>,
+    pub(crate) scan_progress: Option<ScanProgress>,
+    pub(crate) scan_seq: u64,
+    pub(crate) tree_seq: u64,
+    pub(crate) timeline_seq: u64,
+    pub(crate) config_save_seq: u64,
+    pub(crate) search_seq: Arc<AtomicU64>,
+    pub(crate) search_query: String,
+    pub(crate) search_input: Entity<TextInput>,
+    pub(crate) sunburst_view: Entity<SunburstView>,
+    pub(crate) treemap_view: Entity<TreemapView>,
+    pub(crate) palette_open: bool,
+    pub(crate) trashing: bool,
+    pub(crate) toast_seq: u64,
+    pub(crate) toast: Option<(String, bool)>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl WorkspaceView {
-    /// Constructs the workspace view and triggers the initial async notes load.
+    /// Constructs the Sektor workspace view and kicks off initial off-thread volume & history loads.
     pub fn new(
         config: AppConfig,
         config_store: ConfigStore,
@@ -53,38 +78,11 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let placeholder = t!("notes.placeholder").into_owned();
-        let note_input = cx.new(|cx| TextInput::new(placeholder, cx));
-        let input_sub = cx.subscribe(&note_input, |this, _, event, cx| {
-            if matches!(event, TextInputEvent::Submit) {
-                this.submit_note(cx);
-            }
-        });
-
-        let search_placeholder = t!("notes.search_placeholder").into_owned();
-        let search_input = cx.new(|cx| TextInput::new(search_placeholder, cx));
-        let search_sub = cx.subscribe(&search_input, |this, state, event, cx| {
-            if matches!(event, TextInputEvent::Change) {
-                state.read(cx).value().clone_into(&mut this.search_query);
-                this.recompute_filter();
-                cx.notify();
-            }
-        });
-
-        let bounds_sub = cx.observe_window_bounds(window, |this, window, _| {
-            let size = window.bounds().size;
-            let next = WindowGeometry {
-                width: f32::from(size.width),
-                height: f32::from(size.height),
-            }
-            .clamped();
-            if (this.config.window.width - next.width).abs() >= 4.0
-                || (this.config.window.height - next.height).abs() >= 4.0
-            {
-                this.config.window = next;
-                this.save_config_async();
-            }
-        });
+        let placeholder = t!("explorer.search_placeholder").into_owned();
+        let search_input = cx.new(|cx| TextInput::new(placeholder, cx));
+        let sunburst_view = cx.new(|_| SunburstView::new());
+        let treemap_view = cx.new(|_| TreemapView::new());
+        let subs = wire_subscriptions(&search_input, &sunburst_view, &treemap_view, window, cx);
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
@@ -95,214 +93,92 @@ impl WorkspaceView {
             db,
             runtime,
             focus_handle,
-            section: ActiveSection::Notes,
-            palette_open: false,
-            toast: None,
-            notes: Vec::new(),
-            filtered_notes: Vec::new(),
+            section: ActiveSection::Explorer,
+            explorer_mode: ExplorerMode::Sunburst,
+            volumes: Vec::new(),
+            fda_status: FullDiskAccessStatus::NotApplicable,
+            apfs_snapshot_count: 0,
+            tree: None,
+            focused_node: NodeId(0),
+            hovered_node: None,
+            visible_entries: Vec::new(),
+            bloat_findings: Vec::new(),
+            selected_bloat: HashSet::new(),
+            timeline: TimelineState::default(),
+            collector: Vec::new(),
+            collector_expanded: false,
+            active_scan: None,
+            scan_progress: None,
+            scan_seq: 0,
+            tree_seq: 0,
+            timeline_seq: 0,
+            config_save_seq: 0,
+            search_seq: Arc::new(AtomicU64::new(0)),
             search_query: String::new(),
-            note_input,
             search_input,
-            _subscriptions: vec![input_sub, search_sub, bounds_sub],
+            sunburst_view,
+            treemap_view,
+            palette_open: false,
+            trashing: false,
+            toast_seq: 0,
+            toast: None,
+            _subscriptions: subs,
         };
-        view.refresh_notes(cx);
+        view.load_system_info(cx);
+        view.refresh_timeline(None, cx);
         view
     }
 
-    /// Returns the filtered notes slice for virtualized rendering.
-    #[must_use]
-    pub fn filtered_notes(&self) -> &[Note] {
-        &self.filtered_notes
-    }
-
-    /// Switches the active sidebar section.
-    pub fn set_section(&mut self, section: ActiveSection, cx: &mut Context<'_, Self>) {
-        self.section = section;
-        cx.notify();
-    }
-
-    /// Closes the command palette overlay.
-    pub fn close_palette(&mut self, cx: &mut Context<'_, Self>) {
-        self.palette_open = false;
-        cx.notify();
-    }
-
-    /// Cycles between light and dark themes and saves the preference.
-    pub fn toggle_theme(&mut self, cx: &mut Context<'_, Self>) {
-        let next = next_theme_preference(self.config.theme);
-        self.set_theme(next, cx);
-    }
-
-    /// Applies and persists a theme preference asynchronously.
-    pub fn set_theme(&mut self, pref: ThemePreference, cx: &mut Context<'_, Self>) {
-        self.config.theme = pref;
-        apply_theme(pref, cx);
-        self.save_config_async();
-        cx.notify();
-    }
-
-    /// Validates and persists a new note from the input field.
-    pub fn submit_note(&mut self, cx: &mut Context<'_, Self>) {
-        let raw = self.note_input.read(cx).value().to_owned();
-        let Ok(valid) = NewNote::try_new(raw) else {
-            self.show_toast(t!("notes.empty_error").into_owned(), cx);
-            return;
-        };
-
-        self.note_input
-            .update(cx, |state, cx| state.set_value("", cx));
-        let db = self.db.clone();
-        self.spawn_db_task(
-            cx,
-            move || db.create_note(&valid),
-            |view, note, cx| {
-                view.notes.insert(0, note);
-                view.recompute_filter();
-                cx.notify();
-            },
+    fn render_header(&self, colors: ThemeColors, cx: &mut Context<'_, Self>) -> Div {
+        let subtitle = self.tree.as_ref().map_or_else(
+            || t!("app.subtitle").into_owned(),
+            |t| t.root_path.display().to_string(),
         );
-    }
-
-    /// Toggles a note's completed state in SQLite.
-    pub fn toggle_note(&mut self, id: i64, cx: &mut Context<'_, Self>) {
-        let db = self.db.clone();
-        self.spawn_db_task(
-            cx,
-            move || db.toggle_note(id),
-            |view, updated, cx| {
-                if let Some(item) = view.notes.iter_mut().find(|n| n.id == updated.id) {
-                    *item = updated;
-                }
-                view.recompute_filter();
-                cx.notify();
-            },
-        );
-    }
-
-    /// Deletes a note from SQLite.
-    pub fn delete_note(&mut self, id: i64, cx: &mut Context<'_, Self>) {
-        let db = self.db.clone();
-        self.spawn_db_task(
-            cx,
-            move || db.delete_note(id),
-            move |view, (), cx| {
-                view.notes.retain(|n| n.id != id);
-                view.recompute_filter();
-                cx.notify();
-            },
-        );
-    }
-
-    fn show_toast(&mut self, message: String, cx: &mut Context<'_, Self>) {
-        self.toast = Some(message);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
-            let _ = this.update(cx, |view, cx| {
-                view.toast = None;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn recompute_filter(&mut self) {
-        self.filtered_notes = fuzzy_filter(&self.notes, &self.search_query, |n| &n.title)
-            .into_iter()
-            .cloned()
-            .collect();
-    }
-
-    fn refresh_notes(&mut self, cx: &mut Context<'_, Self>) {
-        let db = self.db.clone();
-        self.spawn_db_task(
-            cx,
-            move || db.list_notes(),
-            |view, notes, cx| {
-                view.notes = notes;
-                view.recompute_filter();
-                cx.notify();
-            },
-        );
-    }
-
-    fn save_config_async(&self) {
-        let store = self.config_store.clone();
-        let cfg = self.config.clone();
-        self.runtime.spawn_blocking(move || {
-            if let Err(err) = store.save(&cfg) {
-                tracing::warn!(%err, "failed to persist config");
-            }
-        });
-    }
-
-    fn spawn_db_task<T, F, H>(&self, cx: &mut Context<'_, Self>, work: F, on_ok: H)
-    where
-        T: Send + 'static,
-        F: FnOnce() -> Result<T, CoreError> + Send + 'static,
-        H: FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
-    {
-        let (tx, rx) = async_channel::bounded(1);
-        self.runtime.spawn_blocking(move || {
-            let _ = tx.send_blocking(work());
-        });
-
-        cx.spawn(async move |this, cx| match rx.recv().await {
-            Ok(Ok(value)) => {
-                let _ = this.update(cx, |view, cx| on_ok(view, value, cx));
-            }
-            Ok(Err(err)) => {
-                tracing::error!(%err, "database operation failed");
-                let _ = this.update(cx, |view, cx| view.show_toast(err.to_string(), cx));
-            }
-            Err(_) => {
-                tracing::warn!("background database task channel closed");
-            }
-        })
-        .detach();
-    }
-
-    fn render_header(
-        colors: crate::theme::ThemeColors,
-        cx: &mut Context<'_, Self>,
-    ) -> impl IntoElement {
+        let palette_lbl = t!("command.open_palette").into_owned();
+        let theme_lbl = t!("theme.toggle").into_owned();
+        let palette_btn = button(
+            "cmd-palette-btn",
+            palette_lbl,
+            ButtonVariant::Ghost,
+            false,
+            colors,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_palette(cx)));
+        let theme_btn = button(
+            "theme-toggle-btn",
+            theme_lbl,
+            ButtonVariant::Ghost,
+            false,
+            colors,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)));
         div()
+            .w_full()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(colors.border)
             .flex()
             .items_center()
             .justify_between()
+            .gap_3()
             .child(
                 div()
-                    .text_sm()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(t!("app.subtitle").into_owned()),
+                    .child(subtitle),
             )
             .child(
                 div()
                     .flex()
+                    .items_center()
+                    .flex_shrink_0()
                     .gap_2()
-                    .child(
-                        button(
-                            "cmd-palette-btn",
-                            t!("command.open_palette").into_owned(),
-                            ButtonVariant::Ghost,
-                            false,
-                            colors,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.palette_open = true;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        button(
-                            "theme-toggle-btn",
-                            t!("theme.toggle").into_owned(),
-                            ButtonVariant::Ghost,
-                            false,
-                            colors,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
-                    ),
+                    .child(palette_btn)
+                    .child(theme_btn),
             )
     }
 }
@@ -311,15 +187,10 @@ impl Render for WorkspaceView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let colors = theme(cx);
         let content = match self.section {
-            ActiveSection::Notes => render_notes(
-                self.notes.is_empty(),
-                self.filtered_notes.len(),
-                &self.note_input,
-                &self.search_input,
-                cx,
-            )
-            .into_any_element(),
-            ActiveSection::Settings => render_settings(self.config.theme, cx).into_any_element(),
+            ActiveSection::Explorer => render_explorer(self, cx).into_any_element(),
+            ActiveSection::Cleanup => render_cleanup(self, cx).into_any_element(),
+            ActiveSection::Timeline => render_timeline(self, cx).into_any_element(),
+            ActiveSection::Settings => render_settings(self, cx).into_any_element(),
         };
 
         div()
@@ -330,40 +201,46 @@ impl Render for WorkspaceView {
             .flex()
             .bg(colors.background)
             .text_color(colors.foreground)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let cmd_or_ctrl =
-                    event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
-                if cmd_or_ctrl && event.keystroke.key == "k" {
-                    this.palette_open = !this.palette_open;
-                    cx.notify();
-                } else if event.keystroke.key == "escape" && this.palette_open {
-                    this.close_palette(cx);
-                }
-            }))
-            .child(render_sidebar(self.section, cx))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(render_sidebar(self, cx))
             .child(
                 div()
                     .flex_1()
                     .h_full()
+                    .min_w_0()
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .p_4()
-                    .gap_4()
-                    .child(Self::render_header(colors, cx))
-                    .child(content),
+                    .child(self.render_header(colors, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .child(content),
+                    )
+                    .child(render_collector_bar(self, cx)),
             )
             .when(self.palette_open, |el| el.child(render_command_palette(cx)))
-            .when_some(self.toast.as_ref(), |el, msg| {
+            .when_some(self.toast.as_ref(), |el, (msg, is_err)| {
+                let bg = if *is_err {
+                    colors.danger
+                } else {
+                    colors.success
+                };
                 el.child(
                     div()
                         .absolute()
-                        .bottom(px(16.0))
+                        .bottom(px(58.0))
                         .right(px(16.0))
+                        .max_w(px(460.0))
                         .px_4()
                         .py_2()
                         .rounded_md()
-                        .bg(colors.danger)
+                        .bg(bg)
                         .text_sm()
                         .text_color(colors.accent_foreground)
                         .child(msg.clone()),

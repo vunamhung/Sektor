@@ -18,13 +18,16 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            bin: rust-boilerplate
+            bin: sektor
+            cli: sektor-cli
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            bin: rust-boilerplate
+            bin: sektor
+            cli: sektor-cli
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            bin: rust-boilerplate.exe
+            bin: sektor.exe
+            cli: sektor-cli.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -51,16 +54,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build distribution binary
-        run: cargo build --profile dist --target ${{ matrix.target }} -p rust-boilerplate
+      - name: Build distribution binaries
+        run: cargo build --profile dist --target ${{ matrix.target }} -p sektor -p sektor-cli
 
-      - name: Package artifact
+      - name: Package artifacts
         shell: bash
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/dist/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          cp "target/${{ matrix.target }}/dist/${{ matrix.cli }}" "dist/${{ matrix.cli }}"
 
-      - name: Upload release asset
+      - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*

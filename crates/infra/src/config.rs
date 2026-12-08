@@ -2,9 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use app_core::{AppConfig, CoreError};
+use parking_lot::Mutex;
+use sektor_core::{AppConfig, CoreError};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Manages reading and writing [`AppConfig`] as TOML on disk.
 #[derive(Debug, Clone)]
@@ -15,7 +17,7 @@ pub struct ConfigStore {
 impl ConfigStore {
     /// Creates a new store pointing at `path`.
     #[must_use]
-    pub fn new(path: PathBuf) -> Self {
+    pub const fn new(path: PathBuf) -> Self {
         Self { path }
     }
 
@@ -30,12 +32,13 @@ impl ConfigStore {
 
     /// Loads config from disk, returning [`AppConfig::default`] if the file does not exist.
     pub fn load(&self) -> Result<AppConfig, CoreError> {
-        if !self.path.exists() {
-            return Ok(AppConfig::default());
-        }
-
-        let raw = fs::read_to_string(&self.path)
-            .map_err(|err| CoreError::Config(format!("failed to read config: {err}")))?;
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(AppConfig::default());
+            }
+            Err(err) => return Err(CoreError::Config(format!("failed to read config: {err}"))),
+        };
         let mut cfg: AppConfig = toml::from_str(&raw)
             .map_err(|err| CoreError::Config(format!("invalid config format: {err}")))?;
         cfg.window = cfg.window.clamped();
@@ -44,7 +47,8 @@ impl ConfigStore {
 
     /// Persists config atomically to disk, creating parent directories if needed.
     pub fn save(&self, cfg: &AppConfig) -> Result<(), CoreError> {
-        if let Some(parent) = self.path.parent() {
+        let _guard = SAVE_LOCK.lock();
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .map_err(|err| CoreError::Config(format!("failed to create config dir: {err}")))?;
         }
@@ -64,8 +68,12 @@ impl ConfigStore {
 
         fs::write(&tmp_path, encoded)
             .map_err(|err| CoreError::Config(format!("failed to write temp config: {err}")))?;
-        fs::rename(&tmp_path, &self.path)
-            .map_err(|err| CoreError::Config(format!("failed to replace config: {err}")))?;
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Config(format!(
+                "failed to replace config: {err}"
+            )));
+        }
         Ok(())
     }
 }
@@ -73,7 +81,7 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use app_core::{ThemePreference, WindowGeometry};
+    use sektor_core::{SizeUnit, ThemePreference, WindowGeometry};
 
     #[test]
     fn test_load_missing_config_returns_default() {
@@ -100,15 +108,39 @@ mod tests {
         let store = ConfigStore::new(dir.path().join("nested/config.toml"));
         let cfg = AppConfig {
             theme: ThemePreference::Dark,
+            size_unit: SizeUnit::Binary,
             locale: "en".to_owned(),
             window: WindowGeometry {
                 width: 1280.0,
                 height: 800.0,
             },
+            last_root: Some("/Users/demo".to_owned()),
         };
 
         store.save(&cfg).expect("save config");
         let loaded = store.load().expect("load config");
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn test_concurrent_saves_are_serialized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::new(dir.path().join("concurrent/config.toml"));
+
+        std::thread::scope(|scope| {
+            for idx in 0..8 {
+                let store = store.clone();
+                scope.spawn(move || {
+                    let cfg = AppConfig {
+                        locale: format!("loc-{idx}"),
+                        ..AppConfig::default()
+                    };
+                    store.save(&cfg).expect("concurrent save must succeed");
+                });
+            }
+        });
+
+        let loaded = store.load().expect("final config must be valid TOML");
+        assert!(loaded.locale.starts_with("loc-"));
     }
 }

@@ -1,6 +1,7 @@
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Render, SharedString,
+    Styled as _, Window, div, px,
 };
 
 use crate::theme::theme;
@@ -29,6 +30,11 @@ impl TextInput {
         }
     }
 
+    /// Focuses this input inside `window`.
+    pub fn focus(&self, window: &mut Window) {
+        self.focus_handle.focus(window);
+    }
+
     /// Returns the current text value.
     #[must_use]
     pub fn value(&self) -> &str {
@@ -39,6 +45,16 @@ impl TextInput {
     pub fn set_value(&mut self, next: impl Into<String>, cx: &mut Context<'_, Self>) {
         self.value = next.into();
         cx.emit(TextInputEvent::Change);
+        cx.notify();
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        _event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.focus_handle.focus(window);
         cx.notify();
     }
 
@@ -74,6 +90,7 @@ impl TextInput {
         if !cmd_or_ctrl
             && !event.keystroke.modifiers.alt
             && let Some(ch) = &event.keystroke.key_char
+            && !ch.chars().any(char::is_control)
         {
             self.value.push_str(ch);
             cx.emit(TextInputEvent::Change);
@@ -126,6 +143,7 @@ impl Render for TextInput {
             .text_sm()
             .text_color(text_color)
             .cursor_text()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(display_text)
     }

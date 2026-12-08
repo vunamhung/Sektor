@@ -1,0 +1,150 @@
+//! Platform-specific filesystem scanning, volume enumeration, and OS actions.
+
+mod actions;
+mod fallback;
+#[cfg(target_os = "macos")]
+mod macos;
+
+use std::path::{Path, PathBuf};
+
+use sektor_core::{ApfsSnapshotInfo, CoreError, FullDiskAccessStatus, NodeKind, VolumeInfo};
+
+pub use actions::{
+    move_to_trash, open_full_disk_access_settings, pick_folder_dialog, preview_quick_look,
+    reveal_in_file_manager,
+};
+
+/// Metadata for a single directory entry returned by [`read_dir_entries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryMeta {
+    pub name: String,
+    pub kind: NodeKind,
+    pub physical_size: u64,
+    pub logical_size: u64,
+    pub modified_epoch: i64,
+    pub dev: u64,
+    pub inode: u64,
+    pub link_count: u32,
+}
+
+/// Reads direct child entries of `path` with full filesystem metadata.
+///
+/// On macOS this uses `getattrlistbulk(2)` to fetch all attributes in bulk and falls
+/// back to `std::fs::read_dir` when a filesystem returns `ENOTSUP`.
+pub fn read_dir_entries(path: &Path) -> Result<Vec<DirEntryMeta>, CoreError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::scanner::read_dir_entries(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fallback::read_dir_entries(path)
+    }
+}
+
+/// Returns `true` when `err` represents a filesystem permission denial (`EACCES` / `EPERM`).
+#[must_use]
+pub fn is_permission_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Platform(msg) => msg.to_ascii_lowercase().contains("permission denied"),
+        _ => false,
+    }
+}
+
+/// Returns the device identifier (`st_dev`) for `path` (or `0` on non-Unix platforms).
+pub fn stat_dev(path: &Path) -> Result<u64, CoreError> {
+    fallback::stat_dev(path)
+}
+
+/// Lists user-relevant mounted filesystem volumes.
+#[must_use]
+pub fn list_volumes() -> Vec<VolumeInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::volumes::list_volumes()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fallback::list_volumes()
+    }
+}
+
+/// Finds the most specific mounted volume containing `path`.
+#[must_use]
+pub fn volume_for_path(path: &Path) -> Option<VolumeInfo> {
+    let resolved = resolve_volume_lookup_path(path);
+    list_volumes()
+        .into_iter()
+        .filter(|vol| resolved.starts_with(&vol.mount_point))
+        .max_by_key(|vol| vol.mount_point.components().count())
+}
+
+/// Returns macOS firmlink virtual mount paths parsed from `/usr/share/firmlinks`.
+///
+/// Always empty on non-macOS platforms.
+#[must_use]
+pub fn macos_firmlinks() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::apfs::macos_firmlinks()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Returns the `st_dev` identifier of `/System/Volumes/Data` on macOS, if mounted.
+#[must_use]
+pub fn macos_data_volume_dev() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::apfs::macos_data_volume_dev()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Lists local APFS snapshots on `volume_path` (macOS only; empty elsewhere or on error).
+#[must_use]
+pub fn list_apfs_snapshots(volume_path: &Path) -> Vec<ApfsSnapshotInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::apfs::list_apfs_snapshots(volume_path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = volume_path;
+        Vec::new()
+    }
+}
+
+/// Checks macOS Full Disk Access via a non-destructive probe.
+#[must_use]
+pub fn check_full_disk_access() -> FullDiskAccessStatus {
+    #[cfg(target_os = "macos")]
+    {
+        macos::apfs::check_full_disk_access()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        FullDiskAccessStatus::NotApplicable
+    }
+}
+
+fn resolve_volume_lookup_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(path);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,39 +1,50 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use app_core::{CoreError, NewNote, Note};
 use parking_lot::Mutex;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
+use sektor_core::{CoreError, DirDelta, DirSnapshot, ScanRecord, ScanTree, compute_dir_deltas};
 
-/// Thread-safe SQLite database wrapper with versioned migrations.
+use crate::db_schema::{
+    DEFAULT_MIN_DIR_BYTES, INSERT_SCAN_SQL, INSERT_SNAPSHOT_SQL, LIST_SCANS_ALL_SQL,
+    LIST_SCANS_ROOT_SQL, LOAD_SNAPSHOTS_SQL, MIGRATION_V1, SNAPSHOT_LIMIT, SNAPSHOT_MAX_DEPTH,
+    map_dir_snapshot, map_scan_record, storage_err, to_sql_i64,
+};
+
+/// Thread-safe SQLite database wrapper for scan history and directory snapshots.
 #[derive(Debug, Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
 }
 
 impl Database {
-    /// Opens a file-backed SQLite database and runs pending migrations.
+    /// Opens a file-backed SQLite database in WAL mode and runs pending migrations.
     pub fn open(path: &Path) -> Result<Self, CoreError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
-                .map_err(|err| CoreError::Storage(format!("failed to create db dir: {err}")))?;
+                .map_err(|err| storage_err("failed to create db dir", err))?;
         }
-        let conn = Connection::open(path)
-            .map_err(|err| CoreError::Storage(format!("failed to open sqlite: {err}")))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
-            .map_err(|err| CoreError::Storage(format!("failed to configure sqlite: {err}")))?;
-        Self::migrate(&conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        let conn =
+            Connection::open(path).map_err(|err| storage_err("failed to open sqlite", err))?;
+        Self::init_connection(
+            conn,
+            "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;",
+        )
     }
 
     /// Opens an isolated in-memory SQLite database and runs pending migrations.
     pub fn open_in_memory() -> Result<Self, CoreError> {
         let conn = Connection::open_in_memory()
-            .map_err(|err| CoreError::Storage(format!("failed to open memory sqlite: {err}")))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")
-            .map_err(|err| CoreError::Storage(format!("failed to configure sqlite: {err}")))?;
+            .map_err(|err| storage_err("failed to open memory sqlite", err))?;
+        Self::init_connection(
+            conn,
+            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;",
+        )
+    }
+
+    fn init_connection(conn: Connection, pragmas: &str) -> Result<Self, CoreError> {
+        conn.execute_batch(pragmas)
+            .map_err(|err| storage_err("failed to configure sqlite", err))?;
         Self::migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -43,132 +54,142 @@ impl Database {
     fn migrate(conn: &Connection) -> Result<(), CoreError> {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(|err| CoreError::Storage(format!("failed to read user_version: {err}")))?;
-
+            .map_err(|err| storage_err("failed to read user_version", err))?;
         if version < 1 {
-            conn.execute_batch(
-                "
-                CREATE TABLE IF NOT EXISTS notes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    completed INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL DEFAULT (unixepoch())
-                );
-                PRAGMA user_version = 1;
-                ",
-            )
-            .map_err(|err| CoreError::Storage(format!("migration v1 failed: {err}")))?;
+            conn.execute_batch(MIGRATION_V1)
+                .map_err(|err| storage_err("migration v1 failed", err))?;
         }
-
         Ok(())
     }
 
-    /// Inserts a validated note and returns the persisted record.
-    pub fn create_note(&self, note: &NewNote) -> Result<Note, CoreError> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO notes (title) VALUES (?1)",
-            rusqlite::params![note.title()],
-        )
-        .map_err(|err| CoreError::Storage(format!("failed to insert note: {err}")))?;
-        let id = conn.last_insert_rowid();
-        conn.query_row(
-            "SELECT id, title, completed, created_at FROM notes WHERE id = ?1",
-            rusqlite::params![id],
-            Self::map_note,
-        )
-        .map_err(|err| CoreError::Storage(format!("failed to fetch created note: {err}")))
+    /// Persists a scan and its top directories (>= 10 MB) in a single transaction.
+    pub fn save_scan(&self, tree: &ScanTree) -> Result<i64, CoreError> {
+        self.save_scan_with_min_dir_bytes(tree, DEFAULT_MIN_DIR_BYTES)
     }
 
-    /// Lists all notes ordered by newest first.
-    pub fn list_notes(&self) -> Result<Vec<Note>, CoreError> {
-        let conn = self.conn.lock();
+    /// Persists a scan and its top directories matching `min_dir_bytes` in one transaction.
+    pub fn save_scan_with_min_dir_bytes(
+        &self,
+        tree: &ScanTree,
+        min_dir_bytes: u64,
+    ) -> Result<i64, CoreError> {
+        let snapshots = tree.top_directories(SNAPSHOT_MAX_DEPTH, min_dir_bytes, SNAPSHOT_LIMIT);
+        let root_path = tree.root_path.to_string_lossy();
+        let stats = &tree.stats;
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|err| storage_err("failed to start scan transaction", err))?;
+
+        tx.execute(
+            INSERT_SCAN_SQL,
+            params![
+                root_path.as_ref(),
+                to_sql_i64(stats.total_physical_bytes),
+                to_sql_i64(stats.total_logical_bytes),
+                to_sql_i64(stats.file_count),
+                to_sql_i64(stats.dir_count),
+                stats.volume_total_bytes.map(to_sql_i64),
+                stats.volume_free_bytes.map(to_sql_i64),
+                to_sql_i64(stats.duration_ms),
+            ],
+        )
+        .map_err(|err| storage_err("failed to insert scan", err))?;
+        let scan_id = tx.last_insert_rowid();
+
+        {
+            let mut stmt = tx
+                .prepare(INSERT_SNAPSHOT_SQL)
+                .map_err(|err| storage_err("failed to prepare snapshot insert", err))?;
+            for snap in &snapshots {
+                stmt.execute(params![
+                    scan_id,
+                    &snap.rel_path,
+                    to_sql_i64(snap.physical_size),
+                    to_sql_i64(snap.file_count),
+                ])
+                .map_err(|err| storage_err("failed to insert snapshot", err))?;
+            }
+        }
+
+        tx.commit()
+            .map_err(|err| storage_err("failed to commit scan", err))?;
+        Ok(scan_id)
+    }
+
+    /// Lists historical scans ordered newest-first, optionally filtered by `root_path`.
+    pub fn list_scans(
+        &self,
+        root_path: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScanRecord>, CoreError> {
+        Self::list_scans_conn(&self.conn.lock(), root_path, limit)
+    }
+
+    /// Loads directory snapshots for `scan_id`, ordered largest-first.
+    pub fn load_snapshots(&self, scan_id: i64) -> Result<Vec<DirSnapshot>, CoreError> {
+        Self::load_snapshots_conn(&self.conn.lock(), scan_id)
+    }
+
+    /// Returns `(previous, latest, deltas)` for the two most recent scans of `root_path`.
+    pub fn latest_diff_for_root(
+        &self,
+        root_path: &str,
+    ) -> Result<Option<(ScanRecord, ScanRecord, Vec<DirDelta>)>, CoreError> {
+        let (previous, latest, prev_snaps, latest_snaps) = {
+            let conn = self.conn.lock();
+            let mut scans = Self::list_scans_conn(&conn, Some(root_path), 2)?.into_iter();
+            let (Some(latest), Some(previous)) = (scans.next(), scans.next()) else {
+                return Ok(None);
+            };
+            let prev_snaps = Self::load_snapshots_conn(&conn, previous.id)?;
+            let latest_snaps = Self::load_snapshots_conn(&conn, latest.id)?;
+            (previous, latest, prev_snaps, latest_snaps)
+        };
+        let deltas = compute_dir_deltas(&prev_snaps, &latest_snaps);
+        Ok(Some((previous, latest, deltas)))
+    }
+
+    fn list_scans_conn(
+        conn: &Connection,
+        root_path: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScanRecord>, CoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = if let Some(root) = root_path {
+            let mut stmt = conn
+                .prepare(LIST_SCANS_ROOT_SQL)
+                .map_err(|err| storage_err("failed to prepare scan list query", err))?;
+            stmt.query_map(params![root, limit_i64], map_scan_record)
+                .map_err(|err| storage_err("failed to query scans", err))?
+                .collect::<Result<Vec<_>, _>>()
+        } else {
+            let mut stmt = conn
+                .prepare(LIST_SCANS_ALL_SQL)
+                .map_err(|err| storage_err("failed to prepare scan list query", err))?;
+            stmt.query_map(params![limit_i64], map_scan_record)
+                .map_err(|err| storage_err("failed to query scans", err))?
+                .collect::<Result<Vec<_>, _>>()
+        };
+        rows.map_err(|err| storage_err("failed to map scan row", err))
+    }
+
+    fn load_snapshots_conn(conn: &Connection, scan_id: i64) -> Result<Vec<DirSnapshot>, CoreError> {
         let mut stmt = conn
-            .prepare("SELECT id, title, completed, created_at FROM notes ORDER BY id DESC")
-            .map_err(|err| CoreError::Storage(format!("failed to prepare list query: {err}")))?;
+            .prepare(LOAD_SNAPSHOTS_SQL)
+            .map_err(|err| storage_err("failed to prepare snapshot query", err))?;
         let rows = stmt
-            .query_map([], Self::map_note)
-            .map_err(|err| CoreError::Storage(format!("failed to query notes: {err}")))?;
+            .query_map(params![scan_id], map_dir_snapshot)
+            .map_err(|err| storage_err("failed to query snapshots", err))?;
         rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|err| CoreError::Storage(format!("failed to map note row: {err}")))
-    }
-
-    /// Toggles the `completed` status of a note by `id`.
-    pub fn toggle_note(&self, id: i64) -> Result<Note, CoreError> {
-        let conn = self.conn.lock();
-        let updated = conn
-            .execute(
-                "UPDATE notes SET completed = 1 - completed WHERE id = ?1",
-                rusqlite::params![id],
-            )
-            .map_err(|err| CoreError::Storage(format!("failed to toggle note: {err}")))?;
-        if updated == 0 {
-            return Err(CoreError::NotFound(format!("note {id}")));
-        }
-        conn.query_row(
-            "SELECT id, title, completed, created_at FROM notes WHERE id = ?1",
-            rusqlite::params![id],
-            Self::map_note,
-        )
-        .map_err(|err| CoreError::Storage(format!("failed to fetch toggled note: {err}")))
-    }
-
-    /// Deletes a note by `id`.
-    pub fn delete_note(&self, id: i64) -> Result<(), CoreError> {
-        let conn = self.conn.lock();
-        let deleted = conn
-            .execute("DELETE FROM notes WHERE id = ?1", rusqlite::params![id])
-            .map_err(|err| CoreError::Storage(format!("failed to delete note: {err}")))?;
-        if deleted == 0 {
-            return Err(CoreError::NotFound(format!("note {id}")));
-        }
-        Ok(())
-    }
-
-    fn map_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
-        let completed_int: i64 = row.get(2)?;
-        Ok(Note {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            completed: completed_int != 0,
-            created_at: row.get(3)?,
-        })
+            .map_err(|err| storage_err("failed to map snapshot row", err))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_migrations_are_idempotent() {
-        let db = Database::open_in_memory().expect("open in memory");
-        {
-            let conn = db.conn.lock();
-            Database::migrate(&conn).expect("second migration run should succeed");
-            let version: i64 = conn
-                .query_row("PRAGMA user_version", [], |row| row.get(0))
-                .expect("query user_version");
-            assert_eq!(version, 1);
-        }
-    }
-
-    #[test]
-    fn test_db_crud_lifecycle() {
-        let db = Database::open_in_memory().expect("open in memory");
-        let created = db
-            .create_note(&NewNote::try_new("Build GPUI template").expect("valid"))
-            .expect("create note");
-        assert!(!created.completed);
-
-        let list = db.list_notes().expect("list notes");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].title, "Build GPUI template");
-
-        let toggled = db.toggle_note(created.id).expect("toggle note");
-        assert!(toggled.completed);
-
-        db.delete_note(created.id).expect("delete note");
-        assert_eq!(db.list_notes().expect("list after delete").len(), 0);
-    }
-}
+#[path = "db_tests.rs"]
+mod tests;

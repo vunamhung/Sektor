@@ -1,5 +1,5 @@
 [package]
-name = "rust-boilerplate"
+name = "sektor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,12 +11,16 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-app-core.workspace = true
-app-infra.workspace = true
-app-ui.workspace = true
 async-channel.workspace = true
 dirs.workspace = true
 gpui.workspace = true
 mimalloc.workspace = true
+sektor-core.workspace = true
+sektor-infra.workspace = true
+sektor-platform.workspace = true
+sektor-ui.workspace = true
 tracing.workspace = true
 tray-icon.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { workspace = true, features = ["wayland", "x11"] }

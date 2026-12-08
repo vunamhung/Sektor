@@ -14,7 +14,7 @@ impl AsyncRuntime {
     pub fn new() -> Result<Self, anyhow::Error> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .thread_name("app-worker")
+            .thread_name("sektor-worker")
             .build()?;
         Ok(Self {
             runtime: Arc::new(runtime),
