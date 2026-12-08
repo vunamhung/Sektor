@@ -25,6 +25,8 @@ thread_local! {
 const VREG: u32 = 1;
 const VDIR: u32 = 2;
 const VLNK: u32 = 5;
+/// From macOS `<sys/stat.h>`: file is a dataless cloud stub (iCloud Drive / `FileProvider`).
+const SF_DATALESS: u32 = 0x4000_0000;
 
 /// Reads all direct entries of `path` using `getattrlistbulk(2)` and `fstat(2)`.
 ///
@@ -125,6 +127,7 @@ fn build_dir_attrlist() -> libc::attrlist {
             | libc::ATTR_CMN_DEVID
             | libc::ATTR_CMN_OBJTYPE
             | libc::ATTR_CMN_MODTIME
+            | libc::ATTR_CMN_FLAGS
             | libc::ATTR_CMN_FILEID,
         volattr: 0,
         dirattr: 0,
@@ -186,6 +189,13 @@ pub(crate) fn parse_dir_record(
         0
     };
 
+    let bsd_flags = if (returned.commonattr & libc::ATTR_CMN_FLAGS) != 0 {
+        cursor.read_u32()?
+    } else {
+        0
+    };
+    let cloud_dataless = (bsd_flags & SF_DATALESS) != 0;
+
     let inode = if (returned.commonattr & libc::ATTR_CMN_FILEID) != 0 {
         cursor.read_u64()?
     } else {
@@ -204,11 +214,13 @@ pub(crate) fn parse_dir_record(
         0
     };
 
-    let physical_size = if (returned.fileattr & libc::ATTR_FILE_ALLOCSIZE) != 0 {
+    let raw_physical_size = if (returned.fileattr & libc::ATTR_FILE_ALLOCSIZE) != 0 {
         u64::try_from(cursor.read_i64()?).unwrap_or(0)
     } else {
         0
     };
+    // Cloud-only iCloud/FileProvider stubs occupy no local data blocks; never inflate disk usage.
+    let physical_size = if cloud_dataless { 0 } else { raw_physical_size };
 
     if name.is_empty() || name == "." || name == ".." {
         return None;
@@ -223,5 +235,6 @@ pub(crate) fn parse_dir_record(
         dev,
         inode,
         link_count,
+        cloud_dataless,
     })
 }

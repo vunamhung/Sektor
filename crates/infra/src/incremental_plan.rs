@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 
 use sektor_platform::FsDirtyDir;
 
+use crate::scanner_guards::contains_cloud_storage;
+
 const APFS_DATA_PREFIX: &str = "/System/Volumes/Data";
 const SYNTHETIC_MACOS_ROOTS: [&str; 8] = [
     "/System/Volumes",
@@ -58,6 +60,7 @@ pub(crate) fn plan_dirty_dirs_with(
     let root = root_clean.as_path();
     let ignores = build_ignore_prefixes(root, ignore_prefixes);
     let is_fs_root = root == Path::new("/");
+    let skip_cloud_storage = !contains_cloud_storage(root);
     let mut merged: HashMap<String, (PathBuf, bool)> = HashMap::new();
 
     for item in dirty {
@@ -69,6 +72,7 @@ pub(crate) fn plan_dirty_dirs_with(
             return DirtyPlan::FullRescan("ancestor directory requires recursive rescan");
         }
         if ignores.iter().any(|p| normalized.starts_with(p))
+            || (skip_cloud_storage && contains_cloud_storage(&normalized))
             || (is_fs_root && is_ignored_macos_root_path(&normalized, from_data_vol, firmlinks))
             || normalized.strip_prefix(root).is_err()
         {

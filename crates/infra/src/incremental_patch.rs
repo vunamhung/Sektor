@@ -153,6 +153,7 @@ fn patch_shallow(
                 logical_size: entry.logical_size,
                 modified_epoch: entry.modified_epoch,
                 permission_denied: false,
+                cloud_dataless: entry.cloud_dataless,
                 children: Vec::new(),
             });
         } else {

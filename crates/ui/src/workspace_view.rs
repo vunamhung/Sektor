@@ -5,9 +5,8 @@ use std::sync::atomic::AtomicU64;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Window, div,
 };
 use rust_i18n::t;
 use sektor_core::{AppConfig, BloatFinding, FullDiskAccessStatus, NodeId, ScanTree, VolumeInfo};
@@ -15,23 +14,26 @@ use sektor_infra::{AsyncRuntime, ConfigStore, Database, IndexStore, ScanHandle};
 
 use crate::cleanup_view::render_cleanup;
 use crate::collector_bar::render_collector_bar;
-use crate::command_palette::render_command_palette;
+use crate::command_palette::{render_command_palette, render_workspace_header};
+use crate::context_menu::render_context_menu;
 use crate::explorer_view::render_explorer;
 use crate::live_state::LiveIndexContext;
-use crate::primitives::{ButtonVariant, button, toast_overlay};
+use crate::primitives::toast_overlay;
+use crate::pro_state::ProViewState;
 use crate::settings_view::render_settings;
 use crate::sidebar::render_sidebar;
+use crate::snapshots_view::render_snapshots;
 use crate::state::{
     ActiveSection, CollectorItem, ExplorerMode, ListEntry, ScanProgress, TimelineState,
 };
 use crate::sunburst_canvas::SunburstView;
 use crate::text_input::TextInput;
-use crate::theme::{ThemeColors, theme};
+use crate::theme::theme;
 use crate::timeline_view::render_timeline;
 use crate::treemap_canvas::TreemapView;
 use crate::workspace_nav::wire_subscriptions;
 
-/// Main Sektor desktop workspace coordinating Explorer, Cleanup, Timeline, Settings, and Collector.
+/// Main Sektor desktop workspace coordinating Explorer, Cleanup, Storage, Timeline, and Settings.
 pub struct WorkspaceView {
     pub(crate) config: AppConfig,
     pub(crate) config_store: ConfigStore,
@@ -42,7 +44,6 @@ pub struct WorkspaceView {
     pub(crate) explorer_mode: ExplorerMode,
     pub(crate) volumes: Vec<VolumeInfo>,
     pub(crate) fda_status: FullDiskAccessStatus,
-    pub(crate) apfs_snapshot_count: usize,
     pub(crate) tree: Option<Arc<ScanTree>>,
     pub(crate) focused_node: NodeId,
     pub(crate) hovered_node: Option<NodeId>,
@@ -68,6 +69,7 @@ pub struct WorkspaceView {
     pub(crate) toast_seq: u64,
     pub(crate) toast: Option<(String, bool)>,
     pub(crate) live: LiveIndexContext,
+    pub(crate) pro: ProViewState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,9 +88,18 @@ impl WorkspaceView {
     ) -> Self {
         let placeholder = t!("explorer.search_placeholder").into_owned();
         let search_input = cx.new(|cx| TextInput::new(placeholder, cx));
+        let cleanup_input =
+            cx.new(|cx| TextInput::new("Filter bloat by name, path, or tool...", cx));
         let sunburst_view = cx.new(|_| SunburstView::new());
         let treemap_view = cx.new(|_| TreemapView::new());
-        let subs = wire_subscriptions(&search_input, &sunburst_view, &treemap_view, window, cx);
+        let subs = wire_subscriptions(
+            &search_input,
+            &cleanup_input,
+            &sunburst_view,
+            &treemap_view,
+            window,
+            cx,
+        );
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
@@ -103,7 +114,6 @@ impl WorkspaceView {
             explorer_mode: ExplorerMode::Sunburst,
             volumes: Vec::new(),
             fda_status: FullDiskAccessStatus::NotApplicable,
-            apfs_snapshot_count: 0,
             tree: None,
             focused_node: NodeId(0),
             hovered_node: None,
@@ -129,67 +139,16 @@ impl WorkspaceView {
             toast_seq: 0,
             toast: None,
             live: LiveIndexContext::new(index_store, app_data_dir),
+            pro: ProViewState::new(cleanup_input),
             _subscriptions: subs,
         };
         view.load_system_info(cx);
+        view.refresh_index_cache_stats(cx);
         view.refresh_timeline(None, cx);
         if let Some(last) = view.config.last_root.as_deref().filter(|s| !s.is_empty()) {
             view.auto_hydrate_startup(PathBuf::from(last), cx);
         }
         view
-    }
-
-    fn render_header(&self, colors: ThemeColors, cx: &mut Context<'_, Self>) -> Div {
-        let subtitle = self.tree.as_ref().map_or_else(
-            || t!("app.subtitle").into_owned(),
-            |t| t.root_path.display().to_string(),
-        );
-        let palette_lbl = t!("command.open_palette").into_owned();
-        let theme_lbl = t!("theme.toggle").into_owned();
-        let palette_btn = button(
-            "cmd-palette-btn",
-            palette_lbl,
-            ButtonVariant::Ghost,
-            false,
-            colors,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_palette(cx)));
-        let theme_btn = button(
-            "theme-toggle-btn",
-            theme_lbl,
-            ButtonVariant::Ghost,
-            false,
-            colors,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)));
-        div()
-            .w_full()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(colors.border)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(subtitle),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .child(palette_btn)
-                    .child(theme_btn),
-            )
     }
 }
 
@@ -199,9 +158,30 @@ impl Render for WorkspaceView {
         let content = match self.section {
             ActiveSection::Explorer => render_explorer(self, cx).into_any_element(),
             ActiveSection::Cleanup => render_cleanup(self, cx).into_any_element(),
+            ActiveSection::Snapshots => render_snapshots(self, cx).into_any_element(),
             ActiveSection::Timeline => render_timeline(self, cx).into_any_element(),
             ActiveSection::Settings => render_settings(self, cx).into_any_element(),
         };
+
+        let main_column = div()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(render_workspace_header(self, colors, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .child(content),
+            )
+            .child(render_collector_bar(self, cx));
 
         div()
             .id("workspace-root")
@@ -213,28 +193,11 @@ impl Render for WorkspaceView {
             .text_color(colors.foreground)
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(render_sidebar(self, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.render_header(colors, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .p_4()
-                            .flex()
-                            .flex_col()
-                            .child(content),
-                    )
-                    .child(render_collector_bar(self, cx)),
-            )
+            .child(main_column)
             .when(self.palette_open, |el| el.child(render_command_palette(cx)))
+            .when_some(self.pro.context_menu, |el, menu| {
+                el.child(render_context_menu(self, menu, cx))
+            })
             .when_some(self.toast.as_ref(), |el, (msg, is_err)| {
                 el.child(toast_overlay(msg.clone(), *is_err, colors))
             })

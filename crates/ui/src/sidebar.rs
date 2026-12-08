@@ -18,6 +18,7 @@ pub fn render_sidebar(
 ) -> impl IntoElement {
     let colors = theme(cx);
     let bloat_count = view.bloat_findings.len();
+    let snap_count = view.pro.apfs_snapshots.len();
 
     let header = div()
         .px_2()
@@ -53,6 +54,12 @@ pub fn render_sidebar(
             ActiveSection::Cleanup,
         ),
         (
+            "nav-snapshots",
+            t!("sidebar.snapshots").into_owned(),
+            (snap_count > 0).then_some(snap_count),
+            ActiveSection::Snapshots,
+        ),
+        (
             "nav-timeline",
             t!("sidebar.timeline").into_owned(),
             None,
@@ -71,7 +78,7 @@ pub fn render_sidebar(
         .gap_1()
         .children(nav_specs.into_iter().map(|(id, label, count, sec)| {
             nav_item(id, label, count, view.section == sec, colors)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_section(sec, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.set_section(sec, window, cx)))
         }));
 
     div()
@@ -88,12 +95,7 @@ pub fn render_sidebar(
         .child(header)
         .child(nav)
         .child(render_volumes_section(view, colors, cx))
-        .child(render_footer(
-            view.fda_status,
-            view.apfs_snapshot_count,
-            colors,
-            cx,
-        ))
+        .child(render_footer(view.fda_status, snap_count, colors, cx))
 }
 
 fn nav_item(

@@ -23,6 +23,7 @@ pub(crate) struct RebuiltNode<'a> {
     modified_epoch: i64,
     category: FileCategory,
     permission_denied: bool,
+    cloud_dataless: bool,
     children: Vec<Plan<'a>>,
 }
 
@@ -43,6 +44,7 @@ impl<'a> Plan<'a> {
             modified_epoch: raw.modified_epoch,
             category: classify_file(&raw.name),
             permission_denied: raw.permission_denied,
+            cloud_dataless: raw.cloud_dataless,
             children: Vec::new(),
         })
     }
@@ -83,6 +85,7 @@ impl<'a> Plan<'a> {
             modified_epoch: meta.modified_epoch,
             category,
             permission_denied: meta.permission_denied,
+            cloud_dataless: false,
             children,
         })
     }
@@ -123,58 +126,62 @@ enum PendingChildren<'a> {
     Rebuilt(Vec<Plan<'a>>),
 }
 
+#[derive(Default)]
 pub(crate) struct EmitOutput {
     pub(crate) nodes: Vec<FileNode>,
     pub(crate) names: String,
     pub(crate) permission_denied_count: u64,
+    pub(crate) dataless_file_count: u64,
+    pub(crate) dataless_logical_bytes: u64,
 }
 
 pub(crate) fn emit_tree(old: &ScanTree, root_plan: Plan<'_>) -> EmitOutput {
     let mut ctx = EmitCtx {
-        nodes: Vec::with_capacity(old.nodes.len()),
-        names: String::with_capacity(old.names.len()),
+        out: EmitOutput {
+            nodes: Vec::with_capacity(old.nodes.len()),
+            names: String::with_capacity(old.names.len()),
+            ..EmitOutput::default()
+        },
         queue: VecDeque::new(),
-        permission_denied_count: 0,
     };
     ctx.emit_plan(old, root_plan, None);
     ctx.drain_bfs(old);
-    EmitOutput {
-        nodes: ctx.nodes,
-        names: ctx.names,
-        permission_denied_count: ctx.permission_denied_count,
-    }
+    ctx.out
 }
 
 struct EmitCtx<'a> {
-    nodes: Vec<FileNode>,
-    names: String,
+    out: EmitOutput,
     queue: VecDeque<(usize, PendingChildren<'a>)>,
-    permission_denied_count: u64,
 }
 
 impl<'a> EmitCtx<'a> {
+    fn push_emitted(&mut self, node: FileNode) -> usize {
+        self.out.permission_denied_count += u64::from(node.permission_denied);
+        if node.kind == NodeKind::File && node.cloud_dataless {
+            self.out.dataless_file_count += 1;
+            self.out.dataless_logical_bytes = self
+                .out
+                .dataless_logical_bytes
+                .saturating_add(node.logical_size);
+        }
+        let idx = self.out.nodes.len();
+        self.out.nodes.push(node);
+        idx
+    }
+
     fn push_verbatim(&mut self, old: &ScanTree, old_id: NodeId, parent: Option<NodeId>) {
         let Some(src) = old.node(old_id) else {
             return;
         };
-        let (name_offset, name_len) = push_name(old.name(old_id), &mut self.names);
-        self.permission_denied_count += u64::from(src.permission_denied);
-        let idx = self.nodes.len();
-        self.nodes.push(FileNode {
+        let (name_offset, name_len) = push_name(old.name(old_id), &mut self.out.names);
+        let idx = self.push_emitted(FileNode {
             parent,
             children_start: 0,
             children_len: 0,
             name_offset,
             name_len,
-            physical_size: src.physical_size,
-            logical_size: src.logical_size,
-            file_count: src.file_count,
-            dir_count: src.dir_count,
-            modified_epoch: src.modified_epoch,
-            kind: src.kind,
-            category: src.category,
-            permission_denied: src.permission_denied,
             deleted: false,
+            ..*src
         });
         if src.children_len > 0 {
             self.queue
@@ -186,10 +193,8 @@ impl<'a> EmitCtx<'a> {
         match plan {
             Plan::Verbatim(old_id) => self.push_verbatim(old, old_id, parent),
             Plan::Rebuilt(node) => {
-                let (name_offset, name_len) = push_name(node.name, &mut self.names);
-                self.permission_denied_count += u64::from(node.permission_denied);
-                let idx = self.nodes.len();
-                self.nodes.push(FileNode {
+                let (name_offset, name_len) = push_name(node.name, &mut self.out.names);
+                let idx = self.push_emitted(FileNode {
                     parent,
                     children_start: 0,
                     children_len: 0,
@@ -204,6 +209,7 @@ impl<'a> EmitCtx<'a> {
                     category: node.category,
                     permission_denied: node.permission_denied,
                     deleted: false,
+                    cloud_dataless: node.cloud_dataless,
                 });
                 if !node.children.is_empty() {
                     self.queue
@@ -215,7 +221,7 @@ impl<'a> EmitCtx<'a> {
 
     fn drain_bfs(&mut self, old: &ScanTree) {
         while let Some((parent_idx, pending)) = self.queue.pop_front() {
-            let start = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+            let start = u32::try_from(self.out.nodes.len()).unwrap_or(u32::MAX);
             let parent_id = Some(NodeId(u32::try_from(parent_idx).unwrap_or(0)));
             match pending {
                 PendingChildren::Verbatim(old_parent_id) => {
@@ -229,8 +235,8 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
             }
-            let end = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
-            if let Some(parent_node) = self.nodes.get_mut(parent_idx) {
+            let end = u32::try_from(self.out.nodes.len()).unwrap_or(u32::MAX);
+            if let Some(parent_node) = self.out.nodes.get_mut(parent_idx) {
                 parent_node.children_start = start;
                 parent_node.children_len = end.saturating_sub(start);
             }

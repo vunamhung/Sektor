@@ -9,6 +9,7 @@ pub use crate::explorer_search::{build_direct_entries, search_subtree_entries};
 pub enum ActiveSection {
     Explorer,
     Cleanup,
+    Snapshots,
     Timeline,
     Settings,
 }

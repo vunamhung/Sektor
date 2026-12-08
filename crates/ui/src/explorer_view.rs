@@ -33,7 +33,7 @@ pub fn render_explorer(
         root = root.child(render_scanning_banner(progress, unit, colors, cx));
     }
 
-    let list_pane = render_explorer_list(view.visible_entries.len(), colors, cx);
+    let list_pane = render_explorer_list(view, colors, cx);
     let main_body = render_main_split(view, list_pane, colors);
 
     root.child(render_top_controls(tree, view, colors, cx))

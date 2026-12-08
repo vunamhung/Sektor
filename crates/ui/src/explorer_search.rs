@@ -168,6 +168,7 @@ mod tests {
             logical_size: size,
             modified_epoch: 0,
             permission_denied: false,
+            cloud_dataless: false,
             children,
         }
     }

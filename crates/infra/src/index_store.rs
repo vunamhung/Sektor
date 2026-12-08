@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 use sektor_core::{CoreError, IndexMeta, IndexedTree, ScanTree, decode_index, encode_index_parts};
 
+pub use crate::index_store_cache::{DEFAULT_MAX_CACHE_BYTES, IndexCacheStats};
+use crate::index_store_cache::{clear_dir, evict_lru_in_dir, stats_in_dir};
+
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -41,6 +44,28 @@ impl IndexStore {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Counts `.skt` index files and sums their byte lengths inside the store directory.
+    #[must_use]
+    pub fn stats(&self) -> IndexCacheStats {
+        stats_in_dir(&self.dir)
+    }
+
+    /// Removes all `.skt` and stale `.tmp` files from the store directory, returning count removed.
+    pub fn clear(&self) -> Result<usize, CoreError> {
+        let _guard = self.write_lock.lock();
+        clear_dir(&self.dir)
+    }
+
+    /// Evicts oldest `.skt` files until total cache size is at most `max_bytes`, keeping `keep_path`.
+    pub fn evict_lru_to(
+        &self,
+        max_bytes: u64,
+        keep_path: Option<&Path>,
+    ) -> Result<usize, CoreError> {
+        let _guard = self.write_lock.lock();
+        evict_lru_in_dir(&self.dir, max_bytes, keep_path)
     }
 
     fn file_path(&self, canonical_root: &Path) -> PathBuf {
@@ -137,12 +162,13 @@ impl IndexStore {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self.dir.join(format!("{hash:016x}.{pid}.{seq}.tmp"));
 
-        fs::write(&tmp_path, encoded).map_err(|err| {
-            CoreError::Storage(format!(
+        if let Err(err) = fs::write(&tmp_path, encoded) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CoreError::Storage(format!(
                 "failed to write temporary index {}: {err}",
                 tmp_path.display()
-            ))
-        })?;
+            )));
+        }
 
         #[cfg(windows)]
         if target.exists() {
@@ -154,6 +180,9 @@ impl IndexStore {
                 "failed to replace index {}: {err}",
                 target.display()
             )));
+        }
+        if let Err(err) = evict_lru_in_dir(&self.dir, DEFAULT_MAX_CACHE_BYTES, Some(&target)) {
+            tracing::warn!(error = %err, "failed to enforce index cache byte budget");
         }
         Ok(())
     }

@@ -69,6 +69,7 @@ impl TextInput {
 
         if key == "enter" {
             cx.emit(TextInputEvent::Submit);
+            cx.stop_propagation();
             return;
         }
         if key == "backspace" {
@@ -84,6 +85,7 @@ impl TextInput {
         if key == "escape" && !self.value.is_empty() {
             self.value.clear();
             cx.emit(TextInputEvent::Change);
+            cx.stop_propagation();
             cx.notify();
             return;
         }

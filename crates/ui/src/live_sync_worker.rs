@@ -1,24 +1,32 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
-use sektor_core::{BloatFinding, IndexMeta, NodeId, ScanTree, detect_bloat};
-use sektor_infra::{IncrementalResult, IndexStore, PatchSummary, apply_dirty_dirs};
+use sektor_core::{
+    BloatFinding, IndexMeta, LargestFileEntry, NodeId, ScanTree, detect_bloat, find_largest_files,
+};
+use sektor_infra::{
+    Database, IncrementalResult, IndexStore, PatchSummary, apply_dirty_dirs, make_index_meta,
+};
 use sektor_platform::{FsDirtyDir, FsEventCursor, FsReplayResult, collect_fsevents_since};
 
+use crate::pro_state::{LARGEST_LIMIT, LARGEST_MIN_BYTES};
 use crate::state::format_duration_ms;
 
-/// Cached `.skt` tree payload hydrated off-thread along with precomputed bloat findings.
+/// Cached `.skt` tree payload hydrated off-thread along with precomputed bloat and largest files.
 pub(crate) struct CachedTree {
     pub(crate) tree: Arc<ScanTree>,
     pub(crate) meta: IndexMeta,
     pub(crate) findings: Vec<BloatFinding>,
+    pub(crate) largest_files: Vec<LargestFileEntry>,
 }
 
 /// Bundled data for applying an incrementally patched tree onto [`crate::WorkspaceView`].
 pub(crate) struct PatchPayload {
     pub(crate) tree: Arc<ScanTree>,
     pub(crate) findings: Vec<BloatFinding>,
+    pub(crate) largest_files: Vec<LargestFileEntry>,
     pub(crate) cursor: Option<FsEventCursor>,
     pub(crate) summary: PatchSummary,
 }
@@ -34,11 +42,7 @@ pub(crate) enum CatchupOutcome {
 /// Result of applying a live coalesced OS watcher batch off-thread.
 pub(crate) enum LivePatchOutcome {
     UpToDate,
-    Patched {
-        tree: Arc<ScanTree>,
-        findings: Vec<BloatFinding>,
-        summary: PatchSummary,
-    },
+    Patched(PatchPayload),
     FullRescanRequired(String),
     Failed,
 }
@@ -58,10 +62,12 @@ pub(crate) fn load_cached_with_bloat(store: &IndexStore, root: &Path) -> Option<
     }
     let tree = Arc::new(indexed.tree);
     let findings = detect_bloat(&tree);
+    let largest_files = find_largest_files(&tree, LARGEST_MIN_BYTES, LARGEST_LIMIT);
     Some(CachedTree {
         tree,
         meta: indexed.meta,
         findings,
+        largest_files,
     })
 }
 
@@ -88,9 +94,12 @@ pub(crate) fn run_catchup_blocking(
                 }) => {
                     let arc_tree = Arc::new(patched);
                     let findings = detect_bloat(&arc_tree);
+                    let largest_files =
+                        find_largest_files(&arc_tree, LARGEST_MIN_BYTES, LARGEST_LIMIT);
                     CatchupOutcome::Patched(PatchPayload {
                         tree: arc_tree,
                         findings,
+                        largest_files,
                         cursor: Some(cursor),
                         summary,
                     })
@@ -118,11 +127,14 @@ pub(crate) fn run_live_patch_blocking(
         }) => {
             let arc_tree = Arc::new(patched);
             let findings = detect_bloat(&arc_tree);
-            LivePatchOutcome::Patched {
+            let largest_files = find_largest_files(&arc_tree, LARGEST_MIN_BYTES, LARGEST_LIMIT);
+            LivePatchOutcome::Patched(PatchPayload {
                 tree: arc_tree,
                 findings,
+                largest_files,
+                cursor: None,
                 summary,
-            }
+            })
         }
         Ok(IncrementalResult::FullRescanRequired(reason)) => {
             LivePatchOutcome::FullRescanRequired(reason)
@@ -174,6 +186,26 @@ pub(crate) fn rebind_selected_bloat(
         .filter(|f| selected_paths.contains(f.path.as_path()))
         .map(|f| f.node_id)
         .collect()
+}
+
+/// Persists `.skt` binary index if latest, and optionally records a live timeline snapshot.
+pub(crate) fn save_index_and_timeline_blocking(
+    store: &IndexStore,
+    db: Option<&Database>,
+    tree: &ScanTree,
+    cursor: Option<FsEventCursor>,
+    save_gen: &AtomicU64,
+    expected_gen: u64,
+) {
+    let meta = make_index_meta(cursor);
+    if let Err(err) = store.save_tree_if_latest(tree, meta, save_gen, expected_gen) {
+        tracing::warn!(%err, root = %tree.root_path.display(), "failed to persist binary index");
+    }
+    if let Some(db) = db
+        && let Err(err) = db.maybe_save_live_snapshot(tree, 900, 50 * 1_000_000)
+    {
+        tracing::warn!(%err, root = %tree.root_path.display(), "failed to save live timeline snapshot");
+    }
 }
 
 pub(crate) fn rel_path_under(root: &Path, full: &Path) -> Option<String> {

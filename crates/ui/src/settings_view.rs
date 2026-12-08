@@ -3,7 +3,8 @@ use gpui::{
     Styled as _, div, px,
 };
 use rust_i18n::t;
-use sektor_core::{FullDiskAccessStatus, SizeUnit, ThemePreference};
+use sektor_core::{FullDiskAccessStatus, SizeUnit, ThemePreference, format_bytes};
+use sektor_infra::IndexCacheStats;
 
 use crate::primitives::{ButtonVariant, badge, button, radio_option};
 use crate::theme::{ThemeColors, theme};
@@ -31,6 +32,12 @@ pub fn render_settings(
         .child(render_appearance_group(view.config.theme, colors, cx))
         .child(render_units_group(view.config.size_unit, colors, cx))
         .child(render_permissions_group(view.fda_status, colors, cx))
+        .child(render_cache_group(
+            view.pro.index_cache_stats,
+            view.config.size_unit,
+            colors,
+            cx,
+        ))
 }
 
 fn group_title(label: String, colors: ThemeColors) -> Div {
@@ -137,5 +144,42 @@ fn render_permissions_group(
                 colors,
             )
             .on_click(cx.listener(|this, _, _, cx| this.open_fda_settings(cx))),
+        )
+}
+
+fn render_cache_group(
+    stats: IndexCacheStats,
+    unit: SizeUnit,
+    colors: ThemeColors,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let plural = if stats.file_count == 1 { "" } else { "es" };
+    let summary = format!(
+        "{} cached index{plural} • {}",
+        stats.file_count,
+        format_bytes(stats.total_bytes, unit)
+    );
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap_2()
+        .max_w(px(360.0))
+        .child(group_title(t!("settings.cache_label").into_owned(), colors))
+        .child(
+            div()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(summary),
+        )
+        .child(
+            button(
+                "settings-clear-cache",
+                t!("settings.cache_clear").into_owned(),
+                ButtonVariant::Secondary,
+                false,
+                colors,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.clear_index_cache(cx))),
         )
 }

@@ -2,11 +2,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::Context;
-use sektor_core::{BloatSafety, NodeId, SizeUnit};
+use sektor_core::{NodeId, SizeUnit};
 
 use crate::collector_helpers::{
-    clone_and_mark_deleted, collect_bloat_items, find_live_ancestor, format_trash_toast,
-    is_node_live, stage_batch, stage_item, trash_items_blocking,
+    clone_and_mark_deleted, delete_items_blocking, find_live_ancestor, format_delete_toast,
+    is_node_live, prune_deleted_duplicates, stage_item,
 };
 use crate::state::CollectorItem;
 use crate::workspace_view::WorkspaceView;
@@ -33,6 +33,7 @@ impl WorkspaceView {
         }
         if let Some(pos) = self.collector.iter().position(|item| item.node_id == id) {
             self.collector.remove(pos);
+            self.pro.confirm_permanent_delete = false;
             if self.collector.is_empty() {
                 self.collector_expanded = false;
             }
@@ -41,10 +42,7 @@ impl WorkspaceView {
         }
         let Some(item) = self.tree.as_deref().and_then(|t| {
             let node = t.node(id)?;
-            if node.deleted {
-                return None;
-            }
-            Some(CollectorItem {
+            (!node.deleted).then(|| CollectorItem {
                 node_id: id,
                 path: t.full_path(id),
                 label: t.name(id).to_owned(),
@@ -61,6 +59,7 @@ impl WorkspaceView {
             );
             return;
         }
+        self.pro.confirm_permanent_delete = false;
         cx.notify();
     }
 
@@ -70,6 +69,7 @@ impl WorkspaceView {
             return;
         }
         self.collector.retain(|item| item.node_id != id);
+        self.pro.confirm_permanent_delete = false;
         if self.collector.is_empty() {
             self.collector_expanded = false;
         }
@@ -83,6 +83,7 @@ impl WorkspaceView {
         }
         self.collector.clear();
         self.collector_expanded = false;
+        self.pro.confirm_permanent_delete = false;
         cx.notify();
     }
 
@@ -92,48 +93,40 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Toggles selection of a bloat finding checkbox.
-    pub(crate) fn toggle_bloat_selection(&mut self, id: NodeId, cx: &mut Context<'_, Self>) {
-        if !self.selected_bloat.remove(&id) {
-            self.selected_bloat.insert(id);
-        }
-        cx.notify();
-    }
-
-    /// Stages all `BloatSafety::Safe` findings into the Collector bar.
-    pub(crate) fn stage_all_safe_bloat(&mut self, cx: &mut Context<'_, Self>) {
-        if self.trashing {
-            return;
-        }
-        let items = collect_bloat_items(&self.bloat_findings, |f| f.safety == BloatSafety::Safe);
-        let added = stage_batch(&mut self.collector, items);
-        if added > 0 {
-            self.show_toast(format!("Staged {added} safe cleanup item(s)"), false, cx);
-        }
-    }
-
-    /// Stages all user-checked bloat findings into the Collector bar.
-    pub(crate) fn stage_selected_bloat(&mut self, cx: &mut Context<'_, Self>) {
-        if self.trashing {
-            return;
-        }
-        let selected = &self.selected_bloat;
-        let items = collect_bloat_items(&self.bloat_findings, |f| selected.contains(&f.node_id));
-        let added = stage_batch(&mut self.collector, items);
-        self.selected_bloat.clear();
-        if added > 0 {
-            self.show_toast(format!("Staged {added} selected item(s)"), false, cx);
-        } else {
+    /// Arms 2-step confirmation for permanent deletion of staged Collector items.
+    pub(crate) fn arm_permanent_delete(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.collector.is_empty() && !self.trashing {
+            self.pro.confirm_permanent_delete = true;
             cx.notify();
+        }
+    }
+
+    /// Cancels armed permanent deletion confirmation.
+    pub(crate) fn cancel_permanent_delete(&mut self, cx: &mut Context<'_, Self>) {
+        if self.pro.confirm_permanent_delete {
+            self.pro.confirm_permanent_delete = false;
+            cx.notify();
+        }
+    }
+
+    /// Executes permanent deletion once armed via 2-step confirmation.
+    pub(crate) fn confirm_permanent_delete(&mut self, cx: &mut Context<'_, Self>) {
+        if self.pro.confirm_permanent_delete {
+            self.execute_collector_delete(true, cx);
         }
     }
 
     /// Moves all staged Collector items to the OS Trash off the UI thread.
     pub(crate) fn trash_collector_items(&mut self, cx: &mut Context<'_, Self>) {
+        self.execute_collector_delete(false, cx);
+    }
+
+    fn execute_collector_delete(&mut self, permanent: bool, cx: &mut Context<'_, Self>) {
         if self.collector.is_empty() || self.trashing {
             return;
         }
         self.trashing = true;
+        self.pro.confirm_permanent_delete = false;
         let items = self.collector.clone();
         let unit = self.config.size_unit;
         let tree_seq = self.tree_seq;
@@ -141,40 +134,41 @@ impl WorkspaceView {
 
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn_blocking(move || {
-            let _ = tx.send_blocking(trash_items_blocking(items));
+            let _ = tx.send_blocking(delete_items_blocking(items, permanent));
         });
 
         cx.spawn(async move |this, cx| match rx.recv().await {
             Ok((succeeded, failed)) => {
                 let _ = this.update(cx, |view, cx| {
-                    view.finish_trash(tree_seq, unit, &succeeded, &failed, cx);
+                    view.finish_delete(tree_seq, unit, permanent, &succeeded, &failed, cx);
                 });
             }
             Err(_) => {
                 let _ = this.update(cx, |view, cx| {
                     view.trashing = false;
                     view.flush_pending_resync(cx);
-                    view.show_toast("Trash operation interrupted".to_owned(), true, cx);
+                    view.show_toast("Delete operation interrupted".to_owned(), true, cx);
                 });
             }
         })
         .detach();
     }
 
-    fn finish_trash(
+    fn finish_delete(
         &mut self,
         tree_seq: u64,
         unit: SizeUnit,
+        permanent: bool,
         succeeded: &[CollectorItem],
         failed: &[(CollectorItem, String)],
         cx: &mut Context<'_, Self>,
     ) {
         let ok_ids: Vec<NodeId> = succeeded.iter().map(|i| i.node_id).collect();
         let ok_set: HashSet<NodeId> = ok_ids.iter().copied().collect();
-        let reclaimed: u64 = succeeded
+        let reclaimed = succeeded
             .iter()
             .fold(0u64, |acc, i| acc.saturating_add(i.physical_size));
-        let msg = format_trash_toast(succeeded.len(), failed, reclaimed, unit);
+        let msg = format_delete_toast(permanent, succeeded.len(), failed, reclaimed, unit);
         let has_err = !failed.is_empty();
 
         if !ok_ids.is_empty() {
@@ -230,6 +224,8 @@ impl WorkspaceView {
 
     fn reconcile_after_delete(&mut self, cx: &mut Context<'_, Self>) {
         self.tree_seq = self.tree_seq.wrapping_add(1);
+        self.pro.context_menu = None;
+        self.pro.selected_list_idx = None;
         if let Some(tree) = self.tree.as_deref() {
             self.focused_node = find_live_ancestor(tree, self.focused_node);
             if self.hovered_node.is_some_and(|id| !is_node_live(tree, id)) {
@@ -238,9 +234,13 @@ impl WorkspaceView {
             self.bloat_findings
                 .retain(|f| is_node_live(tree, f.node_id));
             self.selected_bloat.retain(|id| is_node_live(tree, *id));
+            self.pro
+                .largest_files
+                .retain(|e| is_node_live(tree, e.node_id));
+            prune_deleted_duplicates(tree, &mut self.pro.duplicates);
         }
         if self.tree.is_some() {
-            self.schedule_index_save(cx);
+            self.schedule_index_save(false, cx);
         }
         self.sync_visuals(cx);
         self.refresh_visible_entries(cx);

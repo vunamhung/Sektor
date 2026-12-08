@@ -3,7 +3,7 @@ use crate::error::CoreError;
 use crate::tree::{FileNode, NodeId, NodeKind, ScanStats};
 
 pub(crate) const NODE_RECORD_BYTES: usize = 52;
-pub(crate) const STATS_BYTES: usize = 8 * 8 + 3 * 9;
+pub(crate) const STATS_BYTES: usize = 10 * 8 + 5 * 9;
 
 pub(crate) fn storage_err(msg: &str) -> CoreError {
     CoreError::Storage(msg.to_owned())
@@ -19,12 +19,16 @@ pub(crate) fn write_stats(stats: &ScanStats, out: &mut Vec<u8>) {
         stats.hardlink_deduped_count,
         stats.hardlink_saved_bytes,
         stats.duration_ms,
+        stats.dataless_file_count,
+        stats.dataless_logical_bytes,
     ] {
         out.extend_from_slice(&val.to_le_bytes());
     }
     write_opt_u64(stats.volume_total_bytes, out);
     write_opt_u64(stats.volume_free_bytes, out);
     write_opt_u64(stats.hidden_space_bytes, out);
+    write_opt_u64(stats.clone_overlap_bytes, out);
+    write_opt_u64(stats.purgeable_bytes, out);
 }
 
 pub(crate) fn read_stats(r: &mut Reader<'_>) -> Result<ScanStats, CoreError> {
@@ -37,9 +41,13 @@ pub(crate) fn read_stats(r: &mut Reader<'_>) -> Result<ScanStats, CoreError> {
         hardlink_deduped_count: r.read_u64()?,
         hardlink_saved_bytes: r.read_u64()?,
         duration_ms: r.read_u64()?,
+        dataless_file_count: r.read_u64()?,
+        dataless_logical_bytes: r.read_u64()?,
         volume_total_bytes: r.read_opt_u64()?,
         volume_free_bytes: r.read_opt_u64()?,
         hidden_space_bytes: r.read_opt_u64()?,
+        clone_overlap_bytes: r.read_opt_u64()?,
+        purgeable_bytes: r.read_opt_u64()?,
     })
 }
 
@@ -75,7 +83,7 @@ pub(crate) fn read_node(r: &mut Reader<'_>) -> Result<FileNode, CoreError> {
     let children_len = r.read_u32()?;
     let name_offset = r.read_u32()?;
     let name_len = r.read_u16()?;
-    let (kind, category, permission_denied, deleted) = decode_flags(r.read_u16()?)?;
+    let flags = decode_flags(r.read_u16()?)?;
     Ok(FileNode {
         parent,
         children_start,
@@ -87,11 +95,20 @@ pub(crate) fn read_node(r: &mut Reader<'_>) -> Result<FileNode, CoreError> {
         file_count: r.read_u32()?,
         dir_count: r.read_u32()?,
         modified_epoch: r.read_i64()?,
-        kind,
-        category,
-        permission_denied,
-        deleted,
+        kind: flags.kind,
+        category: flags.category,
+        permission_denied: flags.permission_denied,
+        deleted: flags.deleted,
+        cloud_dataless: flags.cloud_dataless,
     })
+}
+
+struct DecodedFlags {
+    kind: NodeKind,
+    category: FileCategory,
+    permission_denied: bool,
+    deleted: bool,
+    cloud_dataless: bool,
 }
 
 const fn encode_flags(node: &FileNode) -> u16 {
@@ -113,11 +130,12 @@ const fn encode_flags(node: &FileNode) -> u16 {
     };
     let perm = if node.permission_denied { 1 << 6 } else { 0 };
     let del = if node.deleted { 1 << 7 } else { 0 };
-    kind | (cat << 2) | perm | del
+    let dataless = if node.cloud_dataless { 1 << 8 } else { 0 };
+    kind | (cat << 2) | perm | del | dataless
 }
 
-fn decode_flags(flags: u16) -> Result<(NodeKind, FileCategory, bool, bool), CoreError> {
-    if (flags >> 8) != 0 {
+fn decode_flags(flags: u16) -> Result<DecodedFlags, CoreError> {
+    if (flags >> 9) != 0 {
         return Err(storage_err("invalid reserved node flags"));
     }
     let kind = match flags & 0b11 {
@@ -137,12 +155,13 @@ fn decode_flags(flags: u16) -> Result<(NodeKind, FileCategory, bool, bool), Core
         7 => FileCategory::Other,
         _ => return Err(storage_err("invalid node category")),
     };
-    Ok((
+    Ok(DecodedFlags {
         kind,
         category,
-        (flags & (1 << 6)) != 0,
-        (flags & (1 << 7)) != 0,
-    ))
+        permission_denied: (flags & (1 << 6)) != 0,
+        deleted: (flags & (1 << 7)) != 0,
+        cloud_dataless: (flags & (1 << 8)) != 0,
+    })
 }
 
 pub(crate) struct Reader<'a> {

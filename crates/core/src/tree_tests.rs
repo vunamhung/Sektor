@@ -12,6 +12,7 @@ fn file(name: &str, size: u64) -> RawTreeNode {
         logical_size: size,
         modified_epoch: 10,
         permission_denied: false,
+        cloud_dataless: false,
         children: vec![],
     }
 }
@@ -24,6 +25,7 @@ fn dir(name: &str, children: Vec<RawTreeNode>) -> RawTreeNode {
         logical_size: 0,
         modified_epoch: 20,
         permission_denied: false,
+        cloud_dataless: false,
         children,
     }
 }
@@ -137,4 +139,39 @@ fn test_top_directories_prunes_below_threshold_subtrees() {
     let top = tree.top_directories(3, 1_000, 10);
     let paths: Vec<_> = top.iter().map(|d| d.rel_path.as_str()).collect();
     assert_eq!(paths, vec!["big", "big/inner_big"]);
+}
+
+#[test]
+fn test_pack_tree_and_mark_deleted_track_dataless_stats() {
+    let mut cloud = file("icloud.mov", 0);
+    cloud.logical_size = 25_000;
+    cloud.cloud_dataless = true;
+    let root = dir(
+        "root",
+        vec![dir("docs", vec![cloud]), file("local.txt", 400)],
+    );
+    let mut tree = pack_tree(PathBuf::from("/tmp/root"), root, ScanStats::default());
+    assert_eq!(tree.stats.dataless_file_count, 1);
+    assert_eq!(tree.stats.dataless_logical_bytes, 25_000);
+
+    let docs = tree.find_rel_path("docs").expect("docs");
+    tree.mark_deleted(docs);
+    assert_eq!(tree.stats.dataless_file_count, 0);
+    assert_eq!(tree.stats.dataless_logical_bytes, 0);
+}
+
+#[test]
+fn test_find_rel_path_resolves_root_nested_missing_and_deleted() {
+    let mut tree = sample_tree();
+    assert_eq!(tree.find_rel_path(""), Some(NodeId(0)));
+    let raw = tree.find_rel_path("videos/nested/raw.mov").expect("raw");
+    assert_eq!(tree.name(raw), "raw.mov");
+    assert_eq!(tree.find_rel_path("videos/missing"), None);
+    assert_eq!(tree.find_rel_path("/videos"), None);
+    assert_eq!(tree.find_rel_path("videos//nested"), None);
+
+    let nested = tree.find_rel_path("videos/nested").expect("nested");
+    tree.mark_deleted(nested);
+    assert_eq!(tree.find_rel_path("videos/nested"), None);
+    assert_eq!(tree.find_rel_path("videos/nested/raw.mov"), None);
 }

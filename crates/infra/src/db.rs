@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
@@ -67,6 +68,44 @@ impl Database {
         self.save_scan_with_min_dir_bytes(tree, DEFAULT_MIN_DIR_BYTES)
     }
 
+    /// Saves a live timeline snapshot for `tree` when no prior record exists or either the time
+    /// interval (`min_interval_secs`) or physical byte delta (`min_delta_bytes`) threshold is met.
+    pub fn maybe_save_live_snapshot(
+        &self,
+        tree: &ScanTree,
+        min_interval_secs: i64,
+        min_delta_bytes: u64,
+    ) -> Result<bool, CoreError> {
+        let root = tree.root_path.to_string_lossy();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        let mut conn = self.conn.lock();
+        let latest = Self::list_scans_conn(&conn, Some(&root), 1)?
+            .into_iter()
+            .next();
+        let should_save = match latest {
+            None => true,
+            Some(prev) => {
+                now.saturating_sub(prev.scanned_at) >= min_interval_secs
+                    || tree
+                        .stats
+                        .total_physical_bytes
+                        .abs_diff(prev.total_physical_bytes)
+                        >= min_delta_bytes
+            }
+        };
+        if !should_save {
+            return Ok(false);
+        }
+        let snapshots =
+            tree.top_directories(SNAPSHOT_MAX_DEPTH, DEFAULT_MIN_DIR_BYTES, SNAPSHOT_LIMIT);
+        Self::insert_scan_conn(&mut conn, tree, &snapshots)?;
+        Ok(true)
+    }
+
     /// Persists a scan and its top directories matching `min_dir_bytes` in one transaction.
     pub fn save_scan_with_min_dir_bytes(
         &self,
@@ -74,10 +113,17 @@ impl Database {
         min_dir_bytes: u64,
     ) -> Result<i64, CoreError> {
         let snapshots = tree.top_directories(SNAPSHOT_MAX_DEPTH, min_dir_bytes, SNAPSHOT_LIMIT);
+        let mut conn = self.conn.lock();
+        Self::insert_scan_conn(&mut conn, tree, &snapshots)
+    }
+
+    fn insert_scan_conn(
+        conn: &mut Connection,
+        tree: &ScanTree,
+        snapshots: &[DirSnapshot],
+    ) -> Result<i64, CoreError> {
         let root_path = tree.root_path.to_string_lossy();
         let stats = &tree.stats;
-
-        let mut conn = self.conn.lock();
         let tx = conn
             .transaction()
             .map_err(|err| storage_err("failed to start scan transaction", err))?;
@@ -102,7 +148,7 @@ impl Database {
             let mut stmt = tx
                 .prepare(INSERT_SNAPSHOT_SQL)
                 .map_err(|err| storage_err("failed to prepare snapshot insert", err))?;
-            for snap in &snapshots {
+            for snap in snapshots {
                 stmt.execute(params![
                     scan_id,
                     &snap.rel_path,

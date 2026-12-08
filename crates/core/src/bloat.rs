@@ -119,6 +119,7 @@ mod tests {
             logical_size: size,
             modified_epoch: 0,
             permission_denied: false,
+            cloud_dataless: false,
             children: vec![],
         }
     }
@@ -131,6 +132,7 @@ mod tests {
             logical_size: 0,
             modified_epoch: 0,
             permission_denied: false,
+            cloud_dataless: false,
             children,
         }
     }

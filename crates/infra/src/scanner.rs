@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use sektor_core::{CoreError, IndexMeta, ScanTree, pack_tree};
+use sektor_core::{CoreError, IndexMeta, ScanTree, VolumeInfo, pack_tree};
 use sektor_platform::{FsEventCursor, current_fsevent_cursor, volume_for_path};
 
 use crate::runtime::AsyncRuntime;
@@ -168,13 +168,21 @@ pub(crate) fn attach_volume_stats(tree: &mut ScanTree) {
     let Some(vol) = volume_for_path(&tree.root_path) else {
         return;
     };
+    apply_volume_info(tree, &vol);
+}
+
+fn apply_volume_info(tree: &mut ScanTree, vol: &VolumeInfo) {
     tree.stats.volume_total_bytes = Some(vol.total_bytes);
     tree.stats.volume_free_bytes = Some(vol.available_bytes);
+    tree.stats.purgeable_bytes = vol.purgeable_bytes;
     if tree.root_path == vol.mount_point {
-        tree.stats.hidden_space_bytes = Some(
-            vol.used_bytes
-                .saturating_sub(tree.stats.total_physical_bytes),
-        );
+        if tree.stats.total_physical_bytes > vol.used_bytes {
+            tree.stats.clone_overlap_bytes = Some(tree.stats.total_physical_bytes - vol.used_bytes);
+            tree.stats.hidden_space_bytes = Some(0);
+        } else {
+            tree.stats.hidden_space_bytes = Some(vol.used_bytes - tree.stats.total_physical_bytes);
+            tree.stats.clone_overlap_bytes = None;
+        }
     }
 }
 

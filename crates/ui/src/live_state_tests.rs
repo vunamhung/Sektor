@@ -20,6 +20,7 @@ fn raw_dir(name: &str, children: Vec<RawTreeNode>) -> RawTreeNode {
         logical_size: 0,
         modified_epoch: 0,
         permission_denied: false,
+        cloud_dataless: false,
         children,
     }
 }
@@ -32,6 +33,7 @@ fn raw_file(name: &str, size: u64) -> RawTreeNode {
         logical_size: size,
         modified_epoch: 0,
         permission_denied: false,
+        cloud_dataless: false,
         children: Vec::new(),
     }
 }

@@ -12,6 +12,7 @@ pub struct RawTreeNode {
     pub logical_size: u64,
     pub modified_epoch: i64,
     pub permission_denied: bool,
+    pub cloud_dataless: bool,
     pub children: Vec<RawTreeNode>,
 }
 
@@ -60,6 +61,9 @@ pub fn pack_tree(root_path: PathBuf, mut root: RawTreeNode, mut stats: ScanStats
         stats.file_count = u64::from(root_node.file_count);
         stats.dir_count = u64::from(root_node.dir_count);
     }
+    let (dl_count, dl_logical) = summarize_dataless(&nodes);
+    stats.dataless_file_count = dl_count;
+    stats.dataless_logical_bytes = dl_logical;
 
     ScanTree {
         root_path,
@@ -145,8 +149,21 @@ fn push_node(
         category,
         permission_denied: raw.permission_denied,
         deleted: false,
+        cloud_dataless: raw.cloud_dataless,
     });
     idx
+}
+
+fn summarize_dataless(nodes: &[FileNode]) -> (u64, u64) {
+    let mut count = 0u64;
+    let mut logical = 0u64;
+    for node in nodes {
+        if !node.deleted && node.kind == NodeKind::File && node.cloud_dataless {
+            count += 1;
+            logical = logical.saturating_add(node.logical_size);
+        }
+    }
+    (count, logical)
 }
 
 pub(crate) fn push_name(name: &str, names: &mut String) -> (u32, u16) {

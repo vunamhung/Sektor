@@ -7,7 +7,7 @@ use sektor_infra::{DirtyPreview, preview_dirty_dirs, start_live_watcher};
 use sektor_platform::{FsEventCursor, FsWatchBatch};
 
 use crate::live_state::LiveSyncStatus;
-use crate::live_sync_worker::{LivePatchOutcome, PatchPayload, run_live_patch_blocking};
+use crate::live_sync_worker::{LivePatchOutcome, run_live_patch_blocking};
 use crate::workspace_view::WorkspaceView;
 
 const AUTO_RESCAN_NODE_LIMIT: usize = 50_000;
@@ -170,19 +170,10 @@ impl WorkspaceView {
             return false;
         }
         match outcome {
-            LivePatchOutcome::Patched {
-                tree,
-                findings,
-                summary,
-            } => {
+            LivePatchOutcome::Patched(mut payload) => {
                 if self.tree_seq == expected_tree_seq && !self.trashing {
                     self.advance_cursor_id(latest_event_id);
-                    let payload = PatchPayload {
-                        tree,
-                        findings,
-                        cursor: self.live.latest_cursor,
-                        summary,
-                    };
+                    payload.cursor = self.live.latest_cursor;
                     self.apply_patched_tree(watch_seq, payload, false, cx);
                     false
                 } else {

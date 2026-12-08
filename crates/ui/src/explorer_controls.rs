@@ -157,6 +157,34 @@ pub fn render_stats_strip(
                 colors,
             ))
         })
+        .when_some(stats.purgeable_bytes.filter(|&b| b > 0), |el, purgeable| {
+            el.child(stat_chip(
+                "Purgeable",
+                format_bytes(purgeable, unit),
+                colors,
+            ))
+        })
+        .when(stats.dataless_file_count > 0, |el| {
+            el.child(stat_chip(
+                "Cloud Only",
+                format!(
+                    "{} • {}",
+                    format_count(stats.dataless_file_count),
+                    format_bytes(stats.dataless_logical_bytes, unit)
+                ),
+                colors,
+            ))
+        })
+        .when_some(
+            stats.clone_overlap_bytes.filter(|&b| b > 0),
+            |el, overlap| {
+                el.child(stat_chip(
+                    "Clone Overlap",
+                    format_bytes(overlap, unit),
+                    colors,
+                ))
+            },
+        )
         .when_some(live_status_badge(live_status, colors), |el, pill| {
             el.child(pill)
         })

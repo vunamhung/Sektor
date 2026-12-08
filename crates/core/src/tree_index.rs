@@ -8,7 +8,7 @@ use crate::tree_index_wire::{
 };
 
 const MAGIC: [u8; 4] = *b"SKTR";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const CHECKSUM_BYTES: usize = 8;
 const MIN_HEADER_BYTES: usize = 4 + 4 + CHECKSUM_BYTES;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -29,7 +29,7 @@ pub struct IndexedTree {
     pub meta: IndexMeta,
 }
 
-/// Serializes an [`IndexedTree`] into the compact little-endian `SKTR` v1 binary format.
+/// Serializes an [`IndexedTree`] into the compact little-endian `SKTR` v2 binary format.
 #[must_use]
 pub fn encode_index(indexed: &IndexedTree) -> Vec<u8> {
     encode_index_parts(&indexed.tree, indexed.meta)
@@ -78,7 +78,7 @@ pub fn encode_index_parts(tree: &ScanTree, meta: IndexMeta) -> Vec<u8> {
     out
 }
 
-/// Decodes and validates a compact `SKTR` v1 binary index into an [`IndexedTree`].
+/// Decodes and validates a compact `SKTR` v2 binary index into an [`IndexedTree`].
 pub fn decode_index(bytes: &[u8]) -> Result<IndexedTree, CoreError> {
     if bytes.len() < MIN_HEADER_BYTES {
         return Err(storage_err("index payload too short"));

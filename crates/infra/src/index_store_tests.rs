@@ -1,13 +1,14 @@
-use std::fs;
+use std::fs::{self, File};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use sektor_core::{
     IndexMeta, IndexedTree, NodeKind, RawTreeNode, ScanStats, encode_index, pack_tree,
 };
 
-use super::{IndexStore, canonicalize_or_self};
+use super::{IndexCacheStats, IndexStore, canonicalize_or_self};
 
 fn sample_indexed(root: PathBuf, event_id: u64) -> IndexedTree {
     let raw = RawTreeNode {
@@ -17,6 +18,7 @@ fn sample_indexed(root: PathBuf, event_id: u64) -> IndexedTree {
         logical_size: 0,
         modified_epoch: 100,
         permission_denied: false,
+        cloud_dataless: false,
         children: vec![RawTreeNode {
             name: "data.bin".to_owned(),
             kind: NodeKind::File,
@@ -24,6 +26,7 @@ fn sample_indexed(root: PathBuf, event_id: u64) -> IndexedTree {
             logical_size: 1234,
             modified_epoch: 101,
             permission_denied: false,
+            cloud_dataless: false,
             children: Vec::new(),
         }],
     };
@@ -137,4 +140,78 @@ fn test_save_tree_if_latest_skips_stale_generations() {
         .expect("load final")
         .expect("index exists");
     assert_eq!(loaded.meta.fsevent_id, 20);
+}
+
+#[test]
+fn test_stats_and_clear_manage_skt_and_tmp_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = IndexStore::new(tmp.path().join("indexes"));
+    assert_eq!(store.stats(), IndexCacheStats::default());
+    assert_eq!(store.clear().expect("clear missing dir"), 0);
+
+    let root_a = tmp.path().join("a");
+    let root_b = tmp.path().join("b");
+    fs::create_dir(&root_a).expect("mkdir a");
+    fs::create_dir(&root_b).expect("mkdir b");
+    store
+        .save(&sample_indexed(
+            fs::canonicalize(&root_a).expect("canon a"),
+            1,
+        ))
+        .expect("save a");
+    store
+        .save(&sample_indexed(
+            fs::canonicalize(&root_b).expect("canon b"),
+            2,
+        ))
+        .expect("save b");
+    fs::write(store.dir().join("stale.1.0.tmp"), b"temp").expect("write stale tmp");
+    fs::write(store.dir().join("keep.txt"), b"unrelated").expect("write unrelated");
+
+    let stats = store.stats();
+    assert_eq!(stats.file_count, 2);
+    assert!(stats.total_bytes > 0);
+
+    let removed = store.clear().expect("clear cache");
+    assert_eq!(removed, 3);
+    assert_eq!(store.stats(), IndexCacheStats::default());
+    assert!(store.dir().join("keep.txt").exists());
+}
+
+#[test]
+fn test_evict_lru_to_keeps_newest_and_deletes_oldest() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = IndexStore::new(tmp.path().join("indexes"));
+    fs::create_dir_all(store.dir()).expect("create store dir");
+
+    let write_skt = |name: &str, bytes: usize, epoch_secs: u64| {
+        let p = store.dir().join(name);
+        fs::write(&p, vec![0xAA; bytes]).expect("write skt");
+        let f = File::options().write(true).open(&p).expect("open skt");
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(epoch_secs))
+            .expect("set mtime");
+        p
+    };
+
+    let oldest = write_skt("0001.skt", 300, 1_700_000_100);
+    let middle = write_skt("0002.skt", 300, 1_700_000_200);
+    let newest = write_skt("0003.skt", 300, 1_700_000_300);
+
+    let evicted = store.evict_lru_to(500, Some(&newest)).expect("evict lru");
+    assert_eq!(evicted, 2);
+    assert!(!oldest.exists());
+    assert!(!middle.exists());
+    assert!(newest.exists());
+    assert_eq!(
+        store.stats(),
+        IndexCacheStats {
+            file_count: 1,
+            total_bytes: 300,
+        }
+    );
+
+    // keep_path protects the newly written file even when it alone exceeds max_bytes.
+    let evicted_kept = store.evict_lru_to(100, Some(&newest)).expect("evict kept");
+    assert_eq!(evicted_kept, 0);
+    assert!(newest.exists());
 }

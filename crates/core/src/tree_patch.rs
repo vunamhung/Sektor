@@ -58,6 +58,8 @@ pub fn patch_tree<S: BuildHasher>(
         stats.file_count = 0;
         stats.dir_count = 0;
         stats.permission_denied_count = 0;
+        stats.dataless_file_count = 0;
+        stats.dataless_logical_bytes = 0;
         return ScanTree {
             root_path: old.root_path.clone(),
             nodes: Vec::new(),
@@ -86,6 +88,8 @@ pub fn patch_tree<S: BuildHasher>(
         stats.dir_count = u64::from(root.dir_count);
     }
     stats.permission_denied_count = emitted.permission_denied_count;
+    stats.dataless_file_count = emitted.dataless_file_count;
+    stats.dataless_logical_bytes = emitted.dataless_logical_bytes;
 
     ScanTree {
         root_path: old.root_path.clone(),

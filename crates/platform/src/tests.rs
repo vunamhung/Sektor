@@ -90,6 +90,7 @@ fn read_dir_entries_handles_files_dirs_symlinks_and_hardlinks() {
         assert_eq!(primary.inode, fb.inode);
         assert_eq!(primary.dev, fb.dev);
         assert_eq!(primary.link_count, fb.link_count);
+        assert_eq!(primary.cloud_dataless, fb.cloud_dataless);
     }
 }
 
@@ -153,6 +154,10 @@ fn macos_volumes_and_lookup() {
     assert_eq!(root.name, "Macintosh HD");
     assert!(root.total_bytes > 0);
     assert!(root.used_bytes <= root.total_bytes);
+    let purgeable = root
+        .purgeable_bytes
+        .expect("root purgeable_bytes populated");
+    assert!(purgeable <= root.total_bytes);
 
     for vol in &volumes {
         let mount = vol.mount_point.to_string_lossy();

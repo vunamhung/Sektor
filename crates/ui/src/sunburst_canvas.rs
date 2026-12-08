@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Bounds, Context, EventEmitter, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement as _, Path, PathBuilder, Pixels, Render,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Path, PathBuilder, Pixels, Point, Render,
     StatefulInteractiveElement as _, Styled, Window, canvas, div, point, px,
 };
 use sektor_core::{NodeId, SizeUnit, SunburstArc, format_bytes, hit_test_sunburst};
@@ -12,11 +12,12 @@ use sektor_core::{NodeId, SizeUnit, SunburstArc, format_bytes, hit_test_sunburst
 use crate::theme::{ThemeColors, theme};
 
 /// Interaction events emitted by [`SunburstView`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SunburstEvent {
     Hover(Option<NodeId>),
     DrillDown(NodeId),
     NavigateUp,
+    ContextMenu(NodeId, Point<Pixels>),
 }
 
 /// Interactive 120 FPS concentric Sunburst chart rendered with GPUI canvas paths.
@@ -81,7 +82,7 @@ impl SunburstView {
             f32::from(ev.position.x) - center_x,
             f32::from(ev.position.y) - center_y,
         );
-        if dx.hypot(dy) < inner_r {
+        if ev.button == MouseButton::Left && dx.hypot(dy) < inner_r {
             if self.can_go_up {
                 cx.emit(SunburstEvent::NavigateUp);
             }
@@ -89,7 +90,12 @@ impl SunburstView {
         }
         let hit = hit_test_sunburst(&self.arcs, dx, dy, inner_r, ring_w);
         if let Some(id) = hit.and_then(|i| self.arcs.get(i)?.node_id) {
-            cx.emit(SunburstEvent::DrillDown(id));
+            let out = if ev.button == MouseButton::Right {
+                SunburstEvent::ContextMenu(id, ev.position)
+            } else {
+                SunburstEvent::DrillDown(id)
+            };
+            cx.emit(out);
         }
     }
 }
@@ -160,6 +166,7 @@ impl Render for SunburstView {
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_down))
             .child(chart)
             .child(
                 div()

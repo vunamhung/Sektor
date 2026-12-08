@@ -8,6 +8,7 @@ use std::ptr;
 use sektor_core::VolumeInfo;
 
 use crate::macos::path_to_cstring;
+use crate::macos::purgeable::volume_purgeable_bytes;
 
 const DATA_VOLUME_PATH: &str = "/System/Volumes/Data";
 const SKIPPED_FS_TYPES: &[&str] = &["devfs", "autofs", "nullfs", "synthfs"];
@@ -120,6 +121,18 @@ fn statfs_to_volume_info(
     let is_internal = is_local && !is_removable;
     let is_read_only = (stats_src.f_flags & libc::MNT_RDONLY.cast_unsigned()) != 0;
 
+    // Query purgeable space only on local writable volumes so dead network shares never block.
+    let purgeable_bytes = if is_local && !is_read_only {
+        let query_path = if is_root && data_stats.is_some() {
+            Path::new(DATA_VOLUME_PATH)
+        } else {
+            mount_point.as_path()
+        };
+        volume_purgeable_bytes(query_path)
+    } else {
+        None
+    };
+
     Some(VolumeInfo {
         name,
         mount_point,
@@ -127,7 +140,7 @@ fn statfs_to_volume_info(
         total_bytes,
         available_bytes,
         used_bytes,
-        purgeable_bytes: None,
+        purgeable_bytes,
         is_internal,
         is_read_only,
     })

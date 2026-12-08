@@ -1,39 +1,104 @@
-use std::ops::Range;
-
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, uniform_list,
+    Context, Div, FontWeight, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, div,
 };
 use rust_i18n::t;
 use sektor_core::{BloatFinding, BloatSafety, SizeUnit, format_bytes};
 
-use crate::primitives::{ButtonVariant, badge, button, checkbox, stat_chip};
+use crate::cleanup_bloat_rows::render_bloat_list;
+use crate::cleanup_duplicates::render_duplicates_tab;
+use crate::cleanup_tabs::{centered_card, render_largest_tab};
+use crate::primitives::{ButtonVariant, button, stat_chip};
+use crate::pro_state::{CleanupTab, filter_bloat_indices};
 use crate::theme::{ThemeColors, theme};
 use crate::workspace_view::WorkspaceView;
 
-/// Renders the Dev & AI Bloat Intelligence cleanup view.
+/// Renders the Smart Cleanup workspace with `Dev & AI Bloat`, `Largest Files`, and `Duplicates`.
 pub fn render_cleanup(
     view: &WorkspaceView,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> impl IntoElement {
     let colors = theme(cx);
-    if view.tree.is_none() || view.bloat_findings.is_empty() {
-        let msg = if view.tree.is_none() {
-            t!("cleanup.empty").into_owned()
-        } else {
-            t!("cleanup.no_findings").into_owned()
-        };
-        return surface_card(colors)
-            .size_full()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .text_color(colors.muted_foreground)
-            .child(msg);
+    if view.tree.is_none() {
+        return centered_card(t!("cleanup.empty").into_owned(), colors);
+    }
+
+    let body = match view.pro.cleanup_tab {
+        CleanupTab::Bloat => render_bloat_tab(view, colors, cx),
+        CleanupTab::Largest => render_largest_tab(view, colors, cx),
+        CleanupTab::Duplicates => render_duplicates_tab(view, colors, cx),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_3()
+        .child(render_tab_bar(view, colors, cx))
+        .child(body)
+}
+
+fn render_tab_bar(
+    view: &WorkspaceView,
+    colors: ThemeColors,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let dupes_lbl = if view.pro.dupes_scanned {
+        format!("Duplicates ({})", view.pro.duplicates.len())
+    } else {
+        "Duplicates".to_owned()
+    };
+    let tabs = [
+        (
+            "cleanup-tab-bloat",
+            format!("Dev & AI Bloat ({})", view.bloat_findings.len()),
+            CleanupTab::Bloat,
+        ),
+        (
+            "cleanup-tab-largest",
+            format!("Largest Files ({})", view.pro.largest_files.len()),
+            CleanupTab::Largest,
+        ),
+        ("cleanup-tab-dupes", dupes_lbl, CleanupTab::Duplicates),
+    ];
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .children(tabs.into_iter().map(|(id, lbl, tab)| {
+            button(
+                id,
+                lbl,
+                ButtonVariant::Secondary,
+                view.pro.cleanup_tab == tab,
+                colors,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_cleanup_tab(tab, cx)))
+        }))
+}
+
+fn render_bloat_tab(
+    view: &WorkspaceView,
+    colors: ThemeColors,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    if view.bloat_findings.is_empty() {
+        return centered_card(t!("cleanup.no_findings").into_owned(), colors);
     }
 
     let unit = view.config.size_unit;
+    let filtered = filter_bloat_indices(
+        &view.bloat_findings,
+        view.pro.cleanup_safety_filter,
+        &view.pro.cleanup_query,
+    );
+    let list_area = if filtered.is_empty() {
+        centered_card("No findings match the current filter.", colors)
+    } else {
+        render_bloat_list(filtered, colors, cx)
+    };
+
     div()
         .flex()
         .flex_col()
@@ -42,7 +107,8 @@ pub fn render_cleanup(
         .gap_3()
         .child(render_header(view.selected_bloat.len(), colors, cx))
         .child(render_summary_chips(&view.bloat_findings, unit, colors))
-        .child(render_list(view.bloat_findings.len(), colors, cx))
+        .child(render_filter_bar(view, colors, cx))
+        .child(list_area)
 }
 
 fn render_header(sel: usize, colors: ThemeColors, cx: &mut Context<'_, WorkspaceView>) -> Div {
@@ -69,24 +135,67 @@ fn render_header(sel: usize, colors: ThemeColors, cx: &mut Context<'_, Workspace
     )
     .on_click(cx.listener(|this, _, _, cx| this.stage_selected_bloat(cx)));
 
-    let title = div()
-        .text_base()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.foreground)
-        .child(t!("cleanup.title").into_owned());
-    let btns = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(safe_btn)
-        .child(sel_btn);
     div()
         .flex()
         .items_center()
         .justify_between()
         .gap_3()
-        .child(title)
-        .child(btns)
+        .child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors.foreground)
+                .child(t!("cleanup.title").into_owned()),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(safe_btn)
+                .child(sel_btn),
+        )
+}
+
+fn render_filter_bar(
+    view: &WorkspaceView,
+    colors: ThemeColors,
+    cx: &mut Context<'_, WorkspaceView>,
+) -> Div {
+    let pills = [
+        ("filter-all", "All", None),
+        ("filter-safe", "Safe", Some(BloatSafety::Safe)),
+        ("filter-caution", "Caution", Some(BloatSafety::Caution)),
+        ("filter-review", "Review", Some(BloatSafety::Review)),
+    ];
+    let safety_group = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .children(pills.into_iter().map(|(id, lbl, filter)| {
+            button(
+                id,
+                lbl,
+                ButtonVariant::Secondary,
+                view.pro.cleanup_safety_filter == filter,
+                colors,
+            )
+            .px_2p5()
+            .py_1()
+            .text_xs()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_cleanup_safety_filter(filter, cx)))
+        }));
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(safety_group)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(view.pro.cleanup_search_input.clone()),
+        )
 }
 
 fn render_summary_chips(findings: &[BloatFinding], unit: SizeUnit, colors: ThemeColors) -> Div {
@@ -114,7 +223,7 @@ fn render_summary_chips(findings: &[BloatFinding], unit: SizeUnit, colors: Theme
     )
 }
 
-fn surface_card(colors: ThemeColors) -> Div {
+pub(crate) fn surface_card(colors: ThemeColors) -> Div {
     div()
         .flex_1()
         .min_h_0()
@@ -123,125 +232,4 @@ fn surface_card(colors: ThemeColors) -> Div {
         .border_color(colors.border)
         .bg(colors.surface)
         .flex()
-}
-
-fn render_list(count: usize, colors: ThemeColors, cx: &mut Context<'_, WorkspaceView>) -> Div {
-    let list = uniform_list(
-        "bloat-list",
-        count,
-        cx.processor(|this, range: Range<usize>, _window, cx| {
-            let colors = theme(cx);
-            let unit = this.config.size_unit;
-            this.bloat_findings[range]
-                .iter()
-                .map(|f| {
-                    let checked = this.selected_bloat.contains(&f.node_id);
-                    let staged = this.is_collected(f.node_id);
-                    render_bloat_row(f, unit, checked, staged, colors, cx)
-                })
-                .collect()
-        }),
-    )
-    .flex_1()
-    .size_full();
-    surface_card(colors).p_2().flex_col().child(list)
-}
-
-fn render_bloat_row(
-    finding: &BloatFinding,
-    unit: SizeUnit,
-    checked: bool,
-    staged: bool,
-    colors: ThemeColors,
-    cx: &mut Context<'_, WorkspaceView>,
-) -> Div {
-    let node_id = finding.node_id;
-    let nid = u64::from(node_id.0);
-    let path = finding.path.clone();
-
-    let info = div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w_0()
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.foreground)
-                .child(finding.rule_name.clone()),
-        )
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_xs()
-                .text_color(colors.muted_foreground)
-                .child(finding.relative_path.clone()),
-        );
-
-    let size_col = div()
-        .w(px(80.0))
-        .text_right()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.foreground)
-        .whitespace_nowrap()
-        .child(format_bytes(finding.reclaimable_bytes, unit));
-    let reveal_lbl = t!("explorer.reveal").into_owned();
-    let reveal = button(
-        ("bloat-reveal", nid),
-        reveal_lbl,
-        ButtonVariant::Ghost,
-        false,
-        colors,
-    )
-    .px_2()
-    .py_0p5()
-    .text_xs()
-    .on_click(cx.listener(move |this, _, _, cx| this.reveal_path(path.clone(), cx)));
-
-    let safety_col = colors.safety_color(finding.safety);
-    let right = div()
-        .flex()
-        .items_center()
-        .flex_shrink_0()
-        .gap_2()
-        .child(badge(finding.safety.label(), safety_col))
-        .child(badge(finding.category.label(), colors.muted_foreground))
-        .child(size_col)
-        .when(staged, |el| {
-            el.child(badge(t!("explorer.collected").into_owned(), colors.accent))
-        })
-        .child(reveal);
-
-    let chk = checkbox(("bloat-chk", nid), checked, "", colors)
-        .on_click(cx.listener(move |this, _, _, cx| this.toggle_bloat_selection(node_id, cx)));
-    let left = div()
-        .flex()
-        .items_center()
-        .flex_1()
-        .min_w_0()
-        .gap_2()
-        .child(chk)
-        .child(info);
-
-    div().pb_1().child(
-        div()
-            .id(("bloat-row", nid))
-            .w_full()
-            .px_2p5()
-            .py_1p5()
-            .rounded_md()
-            .bg(colors.surface)
-            .hover(move |s| s.bg(colors.surface_hover))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(left)
-            .child(right),
-    )
 }

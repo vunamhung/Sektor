@@ -19,8 +19,10 @@ mod tests {
         init_i18n("en");
         assert_eq!(t!("app.title"), "Sektor");
         assert_eq!(t!("sidebar.explorer"), "Explorer");
+        assert_eq!(t!("sidebar.snapshots"), "Storage");
         assert_eq!(t!("sidebar.volumes"), "Volumes");
         assert_eq!(t!("sidebar.choose_folder"), "Scan Folder...");
+        assert_eq!(t!("explorer.rescan"), "Full Rescan");
         assert_eq!(t!("command.open_palette"), "Commands (Cmd+K)");
         assert_eq!(t!("theme.toggle"), "Toggle Theme");
         assert_eq!(
@@ -32,5 +34,7 @@ mod tests {
             "Collector empty — stage items to safely move them to Trash"
         );
         assert_eq!(t!("settings.title"), "Preferences");
+        assert_eq!(t!("settings.cache_label"), "Index Cache");
+        assert_eq!(t!("settings.cache_clear"), "Clear Cache");
     }
 }

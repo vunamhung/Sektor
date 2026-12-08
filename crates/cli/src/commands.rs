@@ -7,6 +7,7 @@ use sektor_core::{SizeUnit, detect_bloat};
 use sektor_infra::{Database, IndexStore, scan_blocking, scan_blocking_with_cursor};
 use sektor_platform::{check_full_disk_access, list_apfs_snapshots, list_volumes};
 
+use crate::analysis_commands::{AnalysisOptions, run_dupes, run_largest};
 pub use crate::scan_sync::ScanSyncMode;
 use crate::scan_sync::{ScanOptions, persist_binary_index, resolve_incremental_scan};
 use crate::{Cli, Command, output};
@@ -24,6 +25,11 @@ pub(crate) fn default_data_dir() -> PathBuf {
 /// Returns the shared `SQLite` database path (`dirs::data_local_dir()/sektor/app.db`).
 pub(crate) fn default_db_path() -> PathBuf {
     default_data_dir().join(DB_FILENAME)
+}
+
+/// Returns the shared `.skt` binary index store under Sektor's local data directory.
+pub(crate) fn default_index_store() -> IndexStore {
+    IndexStore::new(IndexStore::default_dir(APP_DATA_SUBDIR))
 }
 
 /// Resolves `path` to its canonical form when accessible, falling back to the input path.
@@ -53,6 +59,36 @@ pub(crate) fn run(cli: &Cli, out: &mut impl Write) -> anyhow::Result<()> {
         }
         Command::Bloat { path, top } => run_bloat(path, *top, unit, cli.json, out),
         Command::Diff { path, top } => run_diff(path, *top, unit, cli.json, out),
+        Command::Largest {
+            path,
+            min_mb,
+            top,
+            incremental,
+        } => {
+            let opts = AnalysisOptions {
+                min_mb: *min_mb,
+                top: *top,
+                incremental: *incremental,
+                unit,
+                json: cli.json,
+            };
+            run_largest(path, opts, out)
+        }
+        Command::Dupes {
+            path,
+            min_mb,
+            top,
+            incremental,
+        } => {
+            let opts = AnalysisOptions {
+                min_mb: *min_mb,
+                top: *top,
+                incremental: *incremental,
+                unit,
+                json: cli.json,
+            };
+            run_dupes(path, opts, out)
+        }
     }
 }
 
@@ -64,7 +100,7 @@ fn run_volumes(unit: SizeUnit, json: bool, out: &mut impl Write) -> anyhow::Resu
 }
 
 fn run_scan(path: &Path, opts: ScanOptions, out: &mut impl Write) -> anyhow::Result<()> {
-    let store = IndexStore::new(IndexStore::default_dir(APP_DATA_SUBDIR));
+    let store = default_index_store();
     let db_path = default_db_path();
     run_scan_with_store(path, opts, &store, &db_path, out)?;
     Ok(())

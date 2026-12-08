@@ -15,10 +15,11 @@ use crate::theme::{ThemeColors, theme};
 const GAP: f32 = 1.5;
 
 /// Interaction events emitted by [`TreemapView`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TreemapEvent {
     Hover(Option<NodeId>),
     DrillDown(NodeId),
+    ContextMenu(NodeId, Point<Pixels>),
 }
 
 /// Interactive 120 FPS squarified Treemap rendered with GPUI canvas quads and clipped labels.
@@ -76,7 +77,12 @@ impl TreemapView {
     fn on_down(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<'_, Self>) {
         let hit = self.hit_at(ev.position);
         if let Some(id) = hit.and_then(|i| self.rects.get(i)?.node_id) {
-            cx.emit(TreemapEvent::DrillDown(id));
+            let out = if ev.button == MouseButton::Right {
+                TreemapEvent::ContextMenu(id, ev.position)
+            } else {
+                TreemapEvent::DrillDown(id)
+            };
+            cx.emit(out);
         }
     }
 }
@@ -117,6 +123,7 @@ impl Render for TreemapView {
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_down))
             .child(chart);
 
         let muted = colors.muted_foreground;

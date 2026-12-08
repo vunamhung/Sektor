@@ -1,19 +1,25 @@
 use std::sync::Arc;
 
-use sektor_core::{BloatFinding, NodeId, ScanTree, SizeUnit, format_bytes};
-use sektor_platform::move_to_trash;
+use sektor_core::{BloatFinding, DuplicateGroup, NodeId, ScanTree, SizeUnit, format_bytes};
+use sektor_platform::{delete_permanently, move_to_trash};
 
 use crate::state::CollectorItem;
 
-/// Moves each staged item to the OS Trash on a worker thread, partitioning outcomes.
+/// Moves or permanently deletes each staged item on a worker thread, partitioning outcomes.
 #[must_use]
-pub(crate) fn trash_items_blocking(
+pub(crate) fn delete_items_blocking(
     items: Vec<CollectorItem>,
+    permanent: bool,
 ) -> (Vec<CollectorItem>, Vec<(CollectorItem, String)>) {
     let mut succeeded = Vec::new();
     let mut failed = Vec::new();
     for item in items {
-        match move_to_trash(&item.path) {
+        let res = if permanent {
+            delete_permanently(&item.path)
+        } else {
+            move_to_trash(&item.path)
+        };
+        match res {
             Ok(()) => succeeded.push(item),
             Err(err) => failed.push((item, err.to_string())),
         }
@@ -100,9 +106,23 @@ pub(crate) fn find_live_ancestor(tree: &ScanTree, mut id: NodeId) -> NodeId {
     id
 }
 
-/// Builds the summary toast message for a completed Trash batch.
+/// Prunes deleted files from cached duplicate groups and drops groups with fewer than 2 files.
+pub(crate) fn prune_deleted_duplicates(tree: &ScanTree, groups: &mut Vec<DuplicateGroup>) {
+    groups.retain_mut(|group| {
+        group.files.retain(|f| is_node_live(tree, f.node_id));
+        if group.files.len() < 2 {
+            return false;
+        }
+        let extra = u64::try_from(group.files.len().saturating_sub(1)).unwrap_or(u64::MAX);
+        group.reclaimable_bytes = group.size_bytes.saturating_mul(extra);
+        true
+    });
+}
+
+/// Builds the summary toast message for a completed Trash or Permanent Delete batch.
 #[must_use]
-pub(crate) fn format_trash_toast(
+pub(crate) fn format_delete_toast(
+    permanent: bool,
     ok_n: usize,
     failed: &[(CollectorItem, String)],
     reclaimed: u64,
@@ -110,19 +130,24 @@ pub(crate) fn format_trash_toast(
 ) -> String {
     let fail_n = failed.len();
     let first_err = failed.first().map_or("unknown error", |(_, e)| e.as_str());
+    let freed = format_bytes(reclaimed, unit);
     if fail_n == 0 {
         let p = if ok_n == 1 { "" } else { "s" };
-        format!(
-            "Moved {ok_n} item{p} to Trash ({} reclaimed)",
-            format_bytes(reclaimed, unit)
-        )
+        if permanent {
+            format!("Permanently deleted {ok_n} item{p} ({freed} freed)")
+        } else {
+            format!("Moved {ok_n} item{p} to Trash ({freed} reclaimed)")
+        }
     } else if ok_n == 0 {
-        format!("Failed to move {fail_n} item(s) to Trash: {first_err}")
+        if permanent {
+            format!("Failed to permanently delete {fail_n} item(s): {first_err}")
+        } else {
+            format!("Failed to move {fail_n} item(s) to Trash: {first_err}")
+        }
+    } else if permanent {
+        format!("Permanently deleted {ok_n} ({freed} freed); {fail_n} failed: {first_err}")
     } else {
-        format!(
-            "Moved {ok_n} to Trash ({} reclaimed); {fail_n} failed: {first_err}",
-            format_bytes(reclaimed, unit)
-        )
+        format!("Moved {ok_n} to Trash ({freed} reclaimed); {fail_n} failed: {first_err}")
     }
 }
 
@@ -142,6 +167,7 @@ mod tests {
             logical_size: size,
             modified_epoch: 0,
             permission_denied: false,
+            cloud_dataless: false,
             children,
         }
     }

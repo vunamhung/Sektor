@@ -26,12 +26,8 @@ impl Drop for DropFlag {
 #[test]
 fn current_cursor_for_root_and_missing_path() {
     let cursor = current_fsevent_cursor(Path::new("/")).expect("root FSEvents cursor present");
-    assert!(cursor.event_id > 0, "expected non-zero global event_id");
-    assert_ne!(
-        cursor.stream_uuid, [0; 16],
-        "expected non-zero volume stream_uuid"
-    );
-
+    assert!(cursor.event_id > 0);
+    assert_ne!(cursor.stream_uuid, [0; 16]);
     let missing = Path::new("/nonexistent-sektor-fsevents-path");
     assert!(current_fsevent_cursor(missing).is_none());
     assert_eq!(
@@ -46,15 +42,19 @@ fn replay_handles_fast_path_and_uuid_mismatch() {
     let root = fs::canonicalize(dir.path()).expect("canonicalize tempdir");
     let current = current_fsevent_cursor(&root).expect("tempdir cursor present");
 
-    // Fast path: cursor already at or ahead of current journal position.
+    // Fast path (or no mutations inside `root`): sibling tests may bump the global event_id in
+    // `$TMPDIR`, so assert that no changes occurred under `root` itself.
     let fast = collect_fsevents_since(&root, current);
     match fast {
         FsReplayResult::Changes { dirs, cursor } => {
-            assert_eq!(dirs, Vec::new());
+            assert!(
+                dirs.iter().all(|d| !d.path.starts_with(&root)),
+                "unexpected changes inside untouched tempdir {root:?}: {dirs:?}"
+            );
             assert!(cursor.event_id >= current.event_id);
             assert_eq!(cursor.stream_uuid, current.stream_uuid);
         }
-        other => panic!("expected fast-path Changes, got {other:?}"),
+        other => panic!("expected Changes, got {other:?}"),
     }
 
     // Cursor strictly ahead of the OS journal must force a full rescan (never rewind silently).

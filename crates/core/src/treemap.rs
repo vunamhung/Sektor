@@ -193,21 +193,27 @@ mod tests {
             logical_size: size,
             modified_epoch: 0,
             permission_denied: false,
+            cloud_dataless: false,
             children: vec![],
         }
     }
 
-    #[test]
-    fn test_treemap_covers_unit_square() {
-        let root = RawTreeNode {
+    fn root(children: Vec<RawTreeNode>) -> RawTreeNode {
+        RawTreeNode {
             name: "root".to_owned(),
             kind: NodeKind::Directory,
             physical_size: 0,
             logical_size: 0,
             modified_epoch: 0,
             permission_denied: false,
-            children: vec![file("a.bin", 600), file("b.mp4", 400)],
-        };
+            cloud_dataless: false,
+            children,
+        }
+    }
+
+    #[test]
+    fn test_treemap_covers_unit_square() {
+        let root = root(vec![file("a.bin", 600), file("b.mp4", 400)]);
         let tree = pack_tree(PathBuf::from("/"), root, ScanStats::default());
         let rects = compute_treemap(&tree, tree.root_id());
         assert_eq!(rects.len(), 2);
@@ -222,16 +228,7 @@ mod tests {
         for i in 0..200 {
             children.push(file(&format!("tiny_{i}.txt"), 4));
         }
-        let root = RawTreeNode {
-            name: "root".to_owned(),
-            kind: NodeKind::Directory,
-            physical_size: 0,
-            logical_size: 0,
-            modified_epoch: 0,
-            permission_denied: false,
-            children,
-        };
-        let tree = pack_tree(PathBuf::from("/"), root, ScanStats::default());
+        let tree = pack_tree(PathBuf::from("/"), root(children), ScanStats::default());
         let rects = compute_treemap(&tree, tree.root_id());
         assert_eq!(rects.len(), 4);
         assert!(rects[0].is_smaller_group);

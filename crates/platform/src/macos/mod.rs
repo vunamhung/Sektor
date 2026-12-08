@@ -1,12 +1,17 @@
 //! macOS-specific filesystem, volume, APFS snapshot, and Full Disk Access implementations.
 
 pub(crate) mod apfs;
+#[cfg(test)]
+mod apfs_tests;
 pub(crate) mod attr_parse;
+#[cfg(test)]
+mod attr_parse_tests;
 pub(crate) mod fsevents;
 pub(crate) mod fsevents_ffi;
 pub(crate) mod fsevents_stream;
 #[cfg(test)]
 mod fsevents_tests;
+pub(crate) mod purgeable;
 pub(crate) mod scanner;
 pub(crate) mod volumes;
 

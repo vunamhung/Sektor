@@ -62,6 +62,16 @@ impl LiveIndexContext {
             watcher: None,
         }
     }
+
+    /// Stops any active watcher, invalidates pending debounced saves, and resets status to `Idle`.
+    pub fn stop(&mut self) {
+        self.watch_seq = self.watch_seq.wrapping_add(1);
+        self.index_save_seq = self.index_save_seq.wrapping_add(1);
+        self.watcher = None;
+        self.needs_resync = false;
+        self.latest_cursor = None;
+        self.status = LiveSyncStatus::Idle;
+    }
 }
 
 /// Rebinds a previously focused relative directory path inside a patched [`ScanTree`].

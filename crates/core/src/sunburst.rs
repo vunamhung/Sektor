@@ -153,6 +153,7 @@ mod tests {
             logical_size: 0,
             modified_epoch: 0,
             permission_denied: false,
+            cloud_dataless: false,
             children: vec![
                 RawTreeNode {
                     name: "big.bin".to_owned(),
@@ -161,6 +162,7 @@ mod tests {
                     logical_size: 700,
                     modified_epoch: 0,
                     permission_denied: false,
+                    cloud_dataless: false,
                     children: vec![],
                 },
                 RawTreeNode {
@@ -170,6 +172,7 @@ mod tests {
                     logical_size: 295,
                     modified_epoch: 0,
                     permission_denied: false,
+                    cloud_dataless: false,
                     children: vec![],
                 },
                 RawTreeNode {
@@ -179,6 +182,7 @@ mod tests {
                     logical_size: 5,
                     modified_epoch: 0,
                     permission_denied: false,
+                    cloud_dataless: false,
                     children: vec![],
                 },
             ],

@@ -230,3 +230,18 @@ fn test_exceeding_max_patch_dirs_triggers_full_rescan() {
         DirtyPlan::FullRescan(_)
     ));
 }
+
+#[test]
+fn test_cloud_storage_skipped_unless_root_is_inside_cloud_storage() {
+    let cs = "/Users/alice/Library/CloudStorage/GoogleDrive/Docs";
+    let p = |r, rec| plan_dirty_dirs_with(Path::new(r), &[dirty(cs, rec)], &[], &[], always_dir);
+    assert_eq!(p("/Users/alice", true), DirtyPlan::UpToDate);
+    assert_eq!(
+        p("/Users/alice/Library/CloudStorage", false),
+        DirtyPlan::Patch(vec![PlannedDir {
+            abs_path: PathBuf::from(cs),
+            rel_path: "GoogleDrive/Docs".to_owned(),
+            recursive: false,
+        }])
+    );
+}

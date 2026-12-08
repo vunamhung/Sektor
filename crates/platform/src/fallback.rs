@@ -103,6 +103,7 @@ fn metadata_to_entry(name: String, meta: &Metadata) -> DirEntryMeta {
         dev,
         inode,
         link_count,
+        cloud_dataless: false,
     }
 }
 

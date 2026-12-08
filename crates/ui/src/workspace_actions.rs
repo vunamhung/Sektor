@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use async_channel::Receiver;
-use gpui::Context;
+use gpui::{Context, Window};
 use rust_i18n::t;
 use sektor_core::{CoreError, NodeId, SizeUnit, ThemePreference};
 use sektor_infra::Database;
@@ -22,16 +22,31 @@ impl WorkspaceView {
     }
 
     /// Switches the active sidebar section.
-    pub(crate) fn set_section(&mut self, section: ActiveSection, cx: &mut Context<'_, Self>) {
+    pub(crate) fn set_section(
+        &mut self,
+        section: ActiveSection,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.section = section;
-        if section == ActiveSection::Timeline {
-            let root = self
-                .tree
-                .as_ref()
-                .map(|t| t.root_path.to_string_lossy().into_owned());
-            self.refresh_timeline(root, cx);
-        } else if section == ActiveSection::Settings {
-            self.load_system_info(cx);
+        self.focus_handle.focus(window);
+        self.pro.context_menu = None;
+        self.pro.confirm_permanent_delete = false;
+        self.pro.confirm_delete_snapshot = None;
+        match section {
+            ActiveSection::Timeline => {
+                let root = self
+                    .tree
+                    .as_ref()
+                    .map(|t| t.root_path.to_string_lossy().into_owned());
+                self.refresh_timeline(root, cx);
+            }
+            ActiveSection::Snapshots => self.load_system_info(cx),
+            ActiveSection::Settings => {
+                self.load_system_info(cx);
+                self.refresh_index_cache_stats(cx);
+            }
+            ActiveSection::Explorer | ActiveSection::Cleanup => {}
         }
         cx.notify();
     }
@@ -90,7 +105,7 @@ impl WorkspaceView {
 
     /// Reveals a tree node in the OS file manager off the UI thread.
     pub(crate) fn reveal_node(&mut self, id: NodeId, cx: &mut Context<'_, Self>) {
-        let Some(path) = self.tree.as_deref().map(|t| t.full_path(id)) else {
+        let Some(path) = self.live_node_path(id) else {
             return;
         };
         self.reveal_path(path, cx);
@@ -103,7 +118,7 @@ impl WorkspaceView {
 
     /// Launches macOS Quick Look preview for a tree node off the UI thread.
     pub(crate) fn preview_node(&mut self, id: NodeId, cx: &mut Context<'_, Self>) {
-        let Some(path) = self.tree.as_deref().map(|t| t.full_path(id)) else {
+        let Some(path) = self.live_node_path(id) else {
             return;
         };
         self.run_platform_op(cx, move || preview_quick_look(&path));
@@ -165,7 +180,7 @@ impl WorkspaceView {
         });
     }
 
-    fn run_platform_op<F>(&self, cx: &mut Context<'_, Self>, op: F)
+    pub(crate) fn run_platform_op<F>(&self, cx: &mut Context<'_, Self>, op: F)
     where
         F: FnOnce() -> Result<(), CoreError> + Send + 'static,
     {

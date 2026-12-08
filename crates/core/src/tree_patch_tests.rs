@@ -15,8 +15,15 @@ fn file(name: &str, phys: u64, logi: u64) -> RawTreeNode {
         logical_size: logi,
         modified_epoch: 100,
         permission_denied: false,
+        cloud_dataless: false,
         children: Vec::new(),
     }
+}
+
+fn cloud(name: &str, phys: u64, logi: u64) -> RawTreeNode {
+    let mut node = file(name, phys, logi);
+    node.cloud_dataless = true;
+    node
 }
 
 fn dir(name: &str, denied: bool, children: Vec<RawTreeNode>) -> RawTreeNode {
@@ -27,11 +34,22 @@ fn dir(name: &str, denied: bool, children: Vec<RawTreeNode>) -> RawTreeNode {
         logical_size: 0,
         modified_epoch: 200,
         permission_denied: denied,
+        cloud_dataless: false,
         children,
     }
 }
 
 fn sample_tree() -> ScanTree {
+    let deep = dir(
+        "deep",
+        false,
+        vec![file("archive.zip", 800, 800), cloud("cloud.mov", 0, 5_000)],
+    );
+    let alpha = dir(
+        "alpha",
+        false,
+        vec![file("lib.rs", 300, 280), file("old.log", 200, 200)],
+    );
     let root = dir(
         "root",
         false,
@@ -40,19 +58,11 @@ fn sample_tree() -> ScanTree {
                 "projects",
                 false,
                 vec![
-                    dir(
-                        "alpha",
-                        false,
-                        vec![file("lib.rs", 300, 280), file("old.log", 200, 200)],
-                    ),
+                    alpha,
                     dir("beta", false, vec![file("movie.mp4", 1_000, 950)]),
                 ],
             ),
-            dir(
-                "untouched",
-                false,
-                vec![dir("deep", false, vec![file("archive.zip", 800, 800)])],
-            ),
+            dir("untouched", false, vec![deep]),
             dir("locked", true, vec![]),
         ],
     );
@@ -71,11 +81,15 @@ fn sample_tree() -> ScanTree {
 fn assert_arena_invariants(tree: &ScanTree) {
     assert!(!tree.nodes.is_empty(), "tree must have root");
     assert_eq!(tree.nodes[0].parent, None);
-    let mut denied_total = 0u64;
+    let (mut denied_total, mut dl_count, mut dl_logical) = (0u64, 0u64, 0u64);
     for (idx, node) in tree.nodes.iter().enumerate() {
         let id = NodeId(u32::try_from(idx).expect("u32 idx"));
         assert!(!node.deleted, "patched tree must strip tombstones");
         denied_total += u64::from(node.permission_denied);
+        if node.kind == NodeKind::File && node.cloud_dataless {
+            dl_count += 1;
+            dl_logical += node.logical_size;
+        }
         assert_eq!(tree.find_rel_path(&tree.relative_path(id)), Some(id));
 
         let kids: Vec<_> = tree.child_ids(id).collect();
@@ -98,29 +112,14 @@ fn assert_arena_invariants(tree: &ScanTree) {
         }
     }
     let root = &tree.nodes[0];
-    assert_eq!(tree.stats.total_physical_bytes, root.physical_size);
-    assert_eq!(tree.stats.total_logical_bytes, root.logical_size);
-    assert_eq!(tree.stats.file_count, u64::from(root.file_count));
-    assert_eq!(tree.stats.dir_count, u64::from(root.dir_count));
-    assert_eq!(tree.stats.permission_denied_count, denied_total);
-}
-
-#[test]
-fn test_find_rel_path_resolves_root_nested_missing_and_deleted() {
-    let mut tree = sample_tree();
-    assert_eq!(tree.find_rel_path(""), Some(NodeId(0)));
-    let zip = tree
-        .find_rel_path("untouched/deep/archive.zip")
-        .expect("zip");
-    assert_eq!(tree.name(zip), "archive.zip");
-    assert_eq!(tree.find_rel_path("untouched/missing"), None);
-    assert_eq!(tree.find_rel_path("/untouched"), None);
-    assert_eq!(tree.find_rel_path("untouched//deep"), None);
-
-    let deep = tree.find_rel_path("untouched/deep").expect("deep");
-    tree.mark_deleted(deep);
-    assert_eq!(tree.find_rel_path("untouched/deep"), None);
-    assert_eq!(tree.find_rel_path("untouched/deep/archive.zip"), None);
+    let s = &tree.stats;
+    assert_eq!(s.total_physical_bytes, root.physical_size);
+    assert_eq!(s.total_logical_bytes, root.logical_size);
+    assert_eq!(s.file_count, u64::from(root.file_count));
+    assert_eq!(s.dir_count, u64::from(root.dir_count));
+    assert_eq!(s.permission_denied_count, denied_total);
+    assert_eq!(s.dataless_file_count, dl_count);
+    assert_eq!(s.dataless_logical_bytes, dl_logical);
 }
 
 #[test]
@@ -130,10 +129,9 @@ fn test_patch_leaf_dir_rolls_up_sizes_sorts_and_updates_category() {
     let patches = HashMap::from([(
         alpha_id,
         DirPatch {
-            kept_subtrees: Vec::new(),
-            fresh_children: vec![file("lib.rs", 2_500, 2_400), file("extra.rs", 400, 350)],
-            permission_denied: false,
+            fresh_children: vec![file("lib.rs", 2_500, 2_400), cloud("extra.rs", 400, 350)],
             modified_epoch: Some(999),
+            ..DirPatch::default()
         },
     )]);
 
@@ -155,10 +153,12 @@ fn test_patch_leaf_dir_rolls_up_sizes_sorts_and_updates_category() {
         next.node(proj_id).map(|n| n.category),
         Some(FileCategory::Code)
     );
-    assert_eq!(next.stats.total_physical_bytes, 4_700);
-    assert_eq!(next.stats.file_count, 4);
-    assert_eq!(next.stats.volume_total_bytes, Some(1_000_000));
-    assert_eq!(next.stats.hardlink_deduped_count, 2);
+    let s = &next.stats;
+    assert_eq!((s.total_physical_bytes, s.file_count), (4_700, 5));
+    assert_eq!(s.dataless_file_count, 2);
+    assert_eq!(s.dataless_logical_bytes, 5_350);
+    assert_eq!(s.volume_total_bytes, Some(1_000_000));
+    assert_eq!(s.hardlink_deduped_count, 2);
 }
 
 #[test]
@@ -174,17 +174,15 @@ fn test_patch_keeps_untouched_sibling_and_applies_nested_patch_simultaneously() 
             DirPatch {
                 kept_subtrees: vec![alpha_id, beta_id],
                 fresh_children: vec![file("readme.md", 600, 600)],
-                permission_denied: false,
-                modified_epoch: None,
+                ..DirPatch::default()
             },
         ),
         (
             beta_id,
             DirPatch {
-                kept_subtrees: Vec::new(),
                 fresh_children: vec![file("clip.mp4", 4_000, 3_800)],
-                permission_denied: false,
                 modified_epoch: Some(777),
+                ..DirPatch::default()
             },
         ),
     ]);
@@ -217,18 +215,15 @@ fn test_patch_removes_dir_toggles_permission_denied_and_compacts_tombstones() {
             old.root_id(),
             DirPatch {
                 kept_subtrees: vec![projects_id, untouched_id],
-                fresh_children: Vec::new(),
-                permission_denied: false,
-                modified_epoch: None,
+                ..DirPatch::default()
             },
         ),
         (
             projects_id,
             DirPatch {
-                kept_subtrees: Vec::new(),
-                fresh_children: Vec::new(),
                 permission_denied: true,
                 modified_epoch: Some(500),
+                ..DirPatch::default()
             },
         ),
     ]);
@@ -237,8 +232,11 @@ fn test_patch_removes_dir_toggles_permission_denied_and_compacts_tombstones() {
     assert_arena_invariants(&next);
     assert_eq!(next.find_rel_path("locked"), None);
     assert_eq!(next.find_rel_path("untouched/deep"), None);
-    assert_eq!((next.stats.dir_count, next.stats.file_count), (3, 0));
-    assert_eq!(next.stats.permission_denied_count, 1);
+    let s = &next.stats;
+    assert_eq!((s.dir_count, s.file_count), (3, 0));
+    assert_eq!(s.permission_denied_count, 1);
+    assert_eq!(s.dataless_file_count, 0);
+    assert_eq!(s.dataless_logical_bytes, 0);
 
     let bytes = encode_index(&IndexedTree {
         tree: next.clone(),

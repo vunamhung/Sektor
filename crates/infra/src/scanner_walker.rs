@@ -178,6 +178,7 @@ const fn dir_node(
         logical_size: 0,
         modified_epoch,
         permission_denied,
+        cloud_dataless: false,
         children,
     }
 }

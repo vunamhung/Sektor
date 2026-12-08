@@ -41,11 +41,10 @@ profile:
 dist:
     cargo build --profile dist -p sektor -p sektor-cli
 
-# Package local macOS .app bundle into target/dist/Sektor.app
-bundle-macos:
-    cargo build --profile dist -p sektor -p sektor-cli
-    rm -rf target/dist/Sektor.app
-    mkdir -p target/dist/Sektor.app/Contents/MacOS target/dist/Sektor.app/Contents/Resources
-    cp target/dist/sektor target/dist/Sektor.app/Contents/MacOS/Sektor
-    cp target/dist/sektor-cli target/dist/Sektor.app/Contents/MacOS/sektor-cli
-    printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Sektor</string><key>CFBundleIdentifier</key><string>com.vunamhung.sektor</string><key>CFBundleName</key><string>Sektor</string><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>0.1.0</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/></dict></plist>\n' > target/dist/Sektor.app/Contents/Info.plist
+# Package macOS .app bundle into target/dist/Sektor.app
+bundle-macos *args:
+    ./scripts/package-macos.sh --app-only {{args}}
+
+# Build and package macOS .app bundle and compressed .dmg installer
+dmg *args:
+    ./scripts/package-macos.sh {{args}}

@@ -18,6 +18,7 @@ fn raw_node(name: &str, kind: NodeKind, size: u64, children: Vec<RawTreeNode>) -
         logical_size: size,
         modified_epoch: 1_700_000_000,
         permission_denied: false,
+        cloud_dataless: false,
         children,
     }
 }

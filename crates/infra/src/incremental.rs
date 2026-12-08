@@ -47,6 +47,7 @@ pub struct PatchSummary {
 
 /// Outcome of applying OS dirty-directory notifications to an existing [`ScanTree`].
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum IncrementalResult {
     UpToDate,
     Patched {

@@ -1,12 +1,15 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, Stateful,
-    StatefulInteractiveElement as _, Styled, div, px,
+    Context, Div, FontWeight, InteractiveElement as _, MouseButton, MouseDownEvent,
+    ParentElement as _, Stateful, StatefulInteractiveElement as _, Styled, div, px,
+    transparent_black,
 };
 use rust_i18n::t;
 use sektor_core::{NodeKind, SizeUnit, format_bytes, format_percent};
 
-use crate::primitives::{ButtonVariant, badge, button};
+use crate::cleanup_tabs::{collect_label_variant, tiny_btn};
+use crate::explorer_list::RowRenderState;
+use crate::primitives::{ButtonVariant, badge};
 use crate::state::ListEntry;
 use crate::theme::ThemeColors;
 use crate::workspace_view::WorkspaceView;
@@ -14,17 +17,22 @@ use crate::workspace_view::WorkspaceView;
 /// Renders a single virtualized Explorer list row keyed by stable [`sektor_core::NodeId`].
 pub fn render_entry_row(
     entry: &ListEntry,
-    unit: SizeUnit,
-    staged: bool,
-    is_hovered: bool,
+    state: RowRenderState,
     colors: ThemeColors,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Div {
-    let nid = u64::from(entry.node_id.0);
-    let row_bg = if is_hovered {
+    let node_id = entry.node_id;
+    let nid = u64::from(node_id.0);
+    let row_idx = state.row_idx;
+    let row_bg = if state.is_selected || state.is_hovered {
         colors.surface_hover
     } else {
         colors.surface
+    };
+    let border_col = if state.is_selected {
+        colors.accent
+    } else {
+        transparent_black()
     };
 
     div().pb_1().child(
@@ -34,19 +42,36 @@ pub fn render_entry_row(
             .px_2p5()
             .py_1p5()
             .rounded_md()
+            .border_1()
+            .border_color(border_col)
             .bg(row_bg)
             .hover(move |s| s.bg(colors.surface_hover))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.focus_handle.focus(window);
+                    this.pro.selected_list_idx = Some(row_idx);
+                    this.open_context_menu(node_id, ev.position, cx);
+                }),
+            )
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
-            .child(render_entry_open_area(entry, colors, cx))
-            .child(render_entry_actions(entry, unit, staged, colors, cx)),
+            .child(render_entry_open_area(entry, row_idx, colors, cx))
+            .child(render_entry_actions(
+                entry,
+                state.unit,
+                state.staged,
+                colors,
+                cx,
+            )),
     )
 }
 
 fn render_entry_open_area(
     entry: &ListEntry,
+    row_idx: usize,
     colors: ThemeColors,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Stateful<Div> {
@@ -103,11 +128,15 @@ fn render_entry_open_area(
         .items_center()
         .gap_2()
         .when(is_dir || is_search_hit, Styled::cursor_pointer)
-        .on_click(cx.listener(move |this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.focus_handle.focus(window);
             if is_dir {
                 this.focus_node(node_id, cx);
             } else if is_search_hit {
                 this.focus_parent_of(node_id, cx);
+            } else {
+                this.pro.selected_list_idx = Some(row_idx);
+                cx.notify();
             }
         }))
         .child(
@@ -139,19 +168,7 @@ fn render_entry_actions(
     let node_id = entry.node_id;
     let nid = u64::from(node_id.0);
     let cat_color = colors.category_color(entry.category);
-    let (collect_lbl, collect_var) = if staged {
-        (
-            t!("explorer.collected").into_owned(),
-            ButtonVariant::Primary,
-        )
-    } else {
-        (
-            t!("explorer.collect").into_owned(),
-            ButtonVariant::Secondary,
-        )
-    };
-    let reveal_lbl = t!("explorer.reveal").into_owned();
-    let preview_lbl = t!("explorer.preview").into_owned();
+    let (collect_lbl, collect_var) = collect_label_variant(staged);
 
     div()
         .flex()
@@ -159,29 +176,22 @@ fn render_entry_actions(
         .flex_shrink_0()
         .gap_1p5()
         .child(badge(entry.category.label(), cat_color))
+        .child(num_cell(
+            76.0,
+            true,
+            colors.foreground,
+            format_bytes(entry.physical_size, unit),
+        ))
+        .child(num_cell(
+            40.0,
+            false,
+            colors.muted_foreground,
+            format_percent(entry.physical_size, entry.share_parent),
+        ))
         .child(
-            div()
-                .w(px(76.0))
-                .text_right()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.foreground)
-                .whitespace_nowrap()
-                .child(format_bytes(entry.physical_size, unit)),
-        )
-        .child(
-            div()
-                .w(px(40.0))
-                .text_right()
-                .text_xs()
-                .text_color(colors.muted_foreground)
-                .whitespace_nowrap()
-                .child(format_percent(entry.physical_size, entry.share_parent)),
-        )
-        .child(
-            row_btn(
+            tiny_btn(
                 ("entry-reveal", nid),
-                reveal_lbl,
+                t!("explorer.reveal").into_owned(),
                 ButtonVariant::Ghost,
                 false,
                 colors,
@@ -189,9 +199,9 @@ fn render_entry_actions(
             .on_click(cx.listener(move |this, _, _, cx| this.reveal_node(node_id, cx))),
         )
         .child(
-            row_btn(
+            tiny_btn(
                 ("entry-preview", nid),
-                preview_lbl,
+                t!("explorer.preview").into_owned(),
                 ButtonVariant::Ghost,
                 false,
                 colors,
@@ -199,7 +209,7 @@ fn render_entry_actions(
             .on_click(cx.listener(move |this, _, _, cx| this.preview_node(node_id, cx))),
         )
         .child(
-            row_btn(
+            tiny_btn(
                 ("entry-collect", nid),
                 collect_lbl,
                 collect_var,
@@ -210,15 +220,18 @@ fn render_entry_actions(
         )
 }
 
-fn row_btn(
-    id: (&'static str, u64),
-    label: String,
-    variant: ButtonVariant,
-    selected: bool,
-    colors: ThemeColors,
-) -> Stateful<Div> {
-    button(id, label, variant, selected, colors)
-        .px_2()
-        .py_0p5()
+fn num_cell(w: f32, bold: bool, color: gpui::Hsla, text: String) -> Div {
+    let weight = if bold {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::NORMAL
+    };
+    div()
+        .w(px(w))
+        .text_right()
         .text_xs()
+        .font_weight(weight)
+        .text_color(color)
+        .whitespace_nowrap()
+        .child(text)
 }

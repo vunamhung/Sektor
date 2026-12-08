@@ -5,16 +5,17 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use sektor_core::{ApfsSnapshotInfo, FullDiskAccessStatus};
+use sektor_core::{ApfsSnapshotInfo, CoreError, FullDiskAccessStatus};
 
 use crate::macos::attr_parse::for_each_record;
 use crate::macos::open_dir_fd;
 
 const FIRMLINKS_PATH: &str = "/usr/share/firmlinks";
-const DATA_VOLUME_PATH: &str = "/System/Volumes/Data";
+pub(crate) const DATA_VOLUME_PATH: &str = "/System/Volumes/Data";
 const TCC_DB_PATH: &str = "/Library/Application Support/com.apple.TCC/TCC.db";
-const TIME_MACHINE_PREFIX: &str = "com.apple.TimeMachine.";
+pub(crate) const TIME_MACHINE_PREFIX: &str = "com.apple.TimeMachine.";
 const SNAPSHOT_BUF_SIZE: usize = 16 * 1024;
 
 #[allow(unsafe_code)]
@@ -84,7 +85,7 @@ pub(crate) fn list_apfs_snapshots(volume_path: &Path) -> Vec<ApfsSnapshotInfo> {
     list_apfs_snapshots_single(volume_path)
 }
 
-fn merge_snapshots(
+pub(crate) fn merge_snapshots(
     primary: Vec<ApfsSnapshotInfo>,
     secondary: Vec<ApfsSnapshotInfo>,
 ) -> Vec<ApfsSnapshotInfo> {
@@ -185,37 +186,48 @@ pub(crate) fn check_full_disk_access() -> FullDiskAccessStatus {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Deletes local APFS Time Machine snapshots matching `date_or_name` via `tmutil`.
+pub(crate) fn delete_apfs_snapshot(date_or_name: &str) -> Result<(), CoreError> {
+    let date = extract_snapshot_date(date_or_name)?;
+    let output = Command::new("tmutil")
+        .args(["deletelocalsnapshots", date])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| CoreError::Platform(format!("launch tmutil: {err}")))?;
 
-    #[test]
-    fn merge_snapshots_deduplicates_by_name_and_preserves_tm_flag() {
-        let tm_name = "com.apple.TimeMachine.2026-01-01-000000.local".to_owned();
-        let data_snaps = vec![ApfsSnapshotInfo {
-            name: tm_name.clone(),
-            volume_path: PathBuf::from(DATA_VOLUME_PATH),
-            is_time_machine: tm_name.starts_with(TIME_MACHINE_PREFIX),
-        }];
-        let root_snaps = vec![
-            ApfsSnapshotInfo {
-                name: tm_name.clone(),
-                volume_path: PathBuf::from("/"),
-                is_time_machine: tm_name.starts_with(TIME_MACHINE_PREFIX),
-            },
-            ApfsSnapshotInfo {
-                name: "com.apple.os.update-abc".to_owned(),
-                volume_path: PathBuf::from("/"),
-                is_time_machine: false,
-            },
-        ];
-
-        let merged = merge_snapshots(data_snaps, root_snaps);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].name, tm_name);
-        assert_eq!(merged[0].volume_path, PathBuf::from(DATA_VOLUME_PATH));
-        assert!(merged[0].is_time_machine);
-        assert_eq!(merged[1].name, "com.apple.os.update-abc");
-        assert!(!merged[1].is_time_machine);
+    if output.status.success() {
+        return Ok(());
     }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("tmutil exited without error details");
+
+    let lowered = detail.to_ascii_lowercase();
+    let needs_admin = ["permission", "privilege", "root", "not permitted"]
+        .iter()
+        .any(|needle| lowered.contains(needle));
+    let hint = if needs_admin {
+        " (administrator privileges or Full Disk Access may be required)"
+    } else {
+        ""
+    };
+
+    Err(CoreError::Platform(format!(
+        "tmutil deletelocalsnapshots {date} failed ({}): {detail}{hint}",
+        output.status
+    )))
+}
+
+/// Extracts and strictly validates a `YYYY-MM-DD-HHMMSS` timestamp from either a raw date
+/// or a full `com.apple.TimeMachine.<date>.local` snapshot name.
+pub(crate) fn extract_snapshot_date(date_or_name: &str) -> Result<&str, CoreError> {
+    sektor_core::parse_tm_local_snapshot_date(date_or_name).ok_or_else(|| {
+        CoreError::Validation(format!(
+            "invalid APFS snapshot date or name (expected YYYY-MM-DD-HHMMSS): {date_or_name}"
+        ))
+    })
 }

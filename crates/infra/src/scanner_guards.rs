@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use parking_lot::Mutex;
 use sektor_platform::{macos_data_volume_dev, macos_firmlinks, stat_dev};
@@ -32,6 +32,7 @@ impl HardlinkTable {
 pub(crate) struct MountGuard {
     root_dev: Option<u64>,
     is_root_scan: bool,
+    skip_cloud_storage: bool,
     firmlinks: HashSet<PathBuf>,
     data_dev: Option<u64>,
 }
@@ -40,6 +41,7 @@ impl MountGuard {
     pub(crate) fn for_root(root_path: &Path) -> Self {
         let root_dev = stat_dev(root_path).ok();
         let is_root_scan = root_path == Path::new("/");
+        let skip_cloud_storage = !contains_cloud_storage(root_path);
         let (firmlinks, data_dev) = if is_root_scan {
             (
                 macos_firmlinks().into_iter().collect(),
@@ -51,6 +53,7 @@ impl MountGuard {
         Self {
             root_dev,
             is_root_scan,
+            skip_cloud_storage,
             firmlinks,
             data_dev,
         }
@@ -63,6 +66,9 @@ impl MountGuard {
         child_dev: u64,
         in_firmlink: bool,
     ) -> (bool, bool) {
+        if self.skip_cloud_storage && is_cloud_storage_dir(child_path) {
+            return (false, false);
+        }
         if self.is_root_scan {
             if is_skipped_root_mount(child_path) {
                 return (false, false);
@@ -115,6 +121,22 @@ fn is_skipped_root_mount(path: &Path) -> bool {
         || path == Path::new("/dev")
 }
 
+fn is_cloud_storage_dir(path: &Path) -> bool {
+    path.ends_with(Path::new("Library/CloudStorage"))
+}
+
+pub(crate) fn contains_cloud_storage(path: &Path) -> bool {
+    let mut prev_library = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) if prev_library && part == "CloudStorage" => return true,
+            Component::Normal(part) => prev_library = part == "Library",
+            _ => prev_library = false,
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +155,7 @@ mod tests {
         let guard = MountGuard {
             root_dev: Some(10),
             is_root_scan: true,
+            skip_cloud_storage: true,
             firmlinks: [PathBuf::from("/Users"), PathBuf::from("/Volumes")]
                 .into_iter()
                 .collect(),
@@ -182,6 +205,7 @@ mod tests {
         let guard = MountGuard {
             root_dev: Some(20),
             is_root_scan: false,
+            skip_cloud_storage: true,
             firmlinks: [PathBuf::from("/Users")].into_iter().collect(),
             data_dev: None,
         };
@@ -200,5 +224,22 @@ mod tests {
             guard.should_descend(Path::new("/Users/alice/no_dev"), 0, false),
             (true, false)
         );
+    }
+
+    #[test]
+    fn test_mount_guard_skips_cloud_storage_unless_explicitly_targeted() {
+        let cs = Path::new("/Users/alice/Library/CloudStorage");
+        let other = Path::new("/Users/alice/MyLibrary/CloudStorage");
+        let sub = Path::new("/Users/alice/Library/CloudStorage/Drive/Sub");
+        let broad = MountGuard::for_root(Path::new("/Users/alice"));
+        assert_eq!(broad.should_descend(cs, 0, false), (false, false));
+        assert_eq!(broad.should_descend(other, 0, false), (true, false));
+        let fs_root = MountGuard::for_root(Path::new("/"));
+        assert_eq!(fs_root.should_descend(cs, 0, true), (false, false));
+
+        let direct = MountGuard::for_root(cs);
+        assert_eq!(direct.should_descend(cs, 0, false), (true, false));
+        let nested = MountGuard::for_root(Path::new("/Users/alice/Library/CloudStorage/Drive"));
+        assert_eq!(nested.should_descend(sub, 0, false), (true, false));
     }
 }

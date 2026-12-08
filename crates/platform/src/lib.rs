@@ -1,6 +1,7 @@
 //! Platform-specific filesystem scanning, volume enumeration, and OS actions.
 
 mod actions;
+mod delete;
 mod fallback;
 mod fsevents_types;
 #[cfg(target_os = "macos")]
@@ -11,9 +12,10 @@ use std::path::{Path, PathBuf};
 use sektor_core::{ApfsSnapshotInfo, CoreError, FullDiskAccessStatus, NodeKind, VolumeInfo};
 
 pub use actions::{
-    move_to_trash, open_full_disk_access_settings, pick_folder_dialog, preview_quick_look,
-    reveal_in_file_manager,
+    empty_trash, move_to_trash, open_full_disk_access_settings, open_in_terminal,
+    pick_folder_dialog, preview_quick_look, reveal_in_file_manager,
 };
+pub use delete::delete_permanently;
 pub use fsevents_types::{FsDirtyDir, FsEventCursor, FsReplayResult, FsWatchBatch, FsWatcher};
 
 /// Metadata for a single directory entry returned by [`read_dir_entries`].
@@ -27,6 +29,7 @@ pub struct DirEntryMeta {
     pub dev: u64,
     pub inode: u64,
     pub link_count: u32,
+    pub cloud_dataless: bool,
 }
 
 /// Reads direct child entries of `path` with full filesystem metadata.
@@ -123,6 +126,24 @@ pub fn list_apfs_snapshots(volume_path: &Path) -> Vec<ApfsSnapshotInfo> {
     }
 }
 
+/// Deletes local APFS Time Machine snapshots matching `date_or_name` (macOS only).
+///
+/// Accepts either a raw `YYYY-MM-DD-HHMMSS` timestamp or a full Time Machine snapshot name
+/// such as `com.apple.TimeMachine.2026-12-08-143022.local`.
+pub fn delete_apfs_snapshot(date_or_name: &str) -> Result<(), CoreError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::apfs::delete_apfs_snapshot(date_or_name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = date_or_name;
+        Err(CoreError::Platform(
+            "APFS snapshots are only supported on macOS".to_owned(),
+        ))
+    }
+}
+
 /// Checks macOS Full Disk Access via a non-destructive probe.
 #[must_use]
 pub fn check_full_disk_access() -> FullDiskAccessStatus {
@@ -198,5 +219,7 @@ fn resolve_volume_lookup_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(test)]
+mod actions_tests;
 #[cfg(test)]
 mod tests;

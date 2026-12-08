@@ -5,6 +5,7 @@ app:
 sidebar:
   explorer: "Explorer"
   cleanup: "Smart Cleanup"
+  snapshots: "Storage"
   timeline: "Timeline"
   settings: "Settings"
   volumes: "Volumes"
@@ -16,7 +17,7 @@ explorer:
   view_sunburst: "Sunburst"
   view_treemap: "Treemap"
   view_list: "List"
-  rescan: "Rescan"
+  rescan: "Full Rescan"
   cancel: "Cancel"
   empty: "Select a volume or folder from the sidebar to start scanning."
   no_matches: "No matching items in this folder."
@@ -60,4 +61,6 @@ settings:
   unit_binary: "Binary (GiB, 1024-based)"
   fda_label: "macOS Permissions"
   fda_open: "Open Full Disk Access Settings"
+  cache_label: "Index Cache"
+  cache_clear: "Clear Cache"
   save_toast: "Preferences saved"

@@ -2,10 +2,11 @@ use std::io::Write;
 use std::path::Path;
 
 use sektor_core::{
-    ApfsSnapshotInfo, BloatFinding, DirDelta, FullDiskAccessStatus, ScanRecord, ScanTree, SizeUnit,
-    VolumeInfo, format_bytes, format_count, format_percent, format_signed_delta,
-    format_unix_timestamp, saturating_signed_diff,
+    ApfsSnapshotInfo, BloatFinding, FullDiskAccessStatus, ScanTree, SizeUnit, VolumeInfo,
+    format_bytes, format_count, format_percent,
 };
+
+pub(crate) use crate::analysis_output::{AnalysisMeta, write_diff, write_dupes, write_largest};
 
 use crate::commands::ScanSyncMode;
 use crate::json_output;
@@ -70,21 +71,39 @@ pub(crate) fn write_scan(
     }
 
     let s = &tree.stats;
-    let phys = format_bytes(s.total_physical_bytes, unit);
-    let logi = format_bytes(s.total_logical_bytes, unit);
-    let hl_saved = format_bytes(s.hardlink_saved_bytes, unit);
-    let hl_cnt = format_count(s.hardlink_deduped_count);
-    let perm_denied = format_count(s.permission_denied_count);
+    let fmt = |b| format_bytes(b, unit);
     writeln!(out, "Root:              {}", tree.root_path.display())?;
-    writeln!(out, "Physical Size:     {phys}")?;
-    writeln!(out, "Logical Size:      {logi}")?;
+    writeln!(out, "Physical Size:     {}", fmt(s.total_physical_bytes))?;
+    writeln!(out, "Logical Size:      {}", fmt(s.total_logical_bytes))?;
     writeln!(out, "Files:             {}", format_count(s.file_count))?;
     writeln!(out, "Dirs:              {}", format_count(s.dir_count))?;
     writeln!(out, "Duration:          {} ms", s.duration_ms)?;
+    let hl_saved = fmt(s.hardlink_saved_bytes);
+    let hl_cnt = format_count(s.hardlink_deduped_count);
     writeln!(out, "Hardlinks Saved:   {hl_saved} ({hl_cnt} deduped)")?;
-    if let Some(hidden) = s.hidden_space_bytes {
-        writeln!(out, "Hidden Space:      {}", format_bytes(hidden, unit))?;
+    for (label, val) in [
+        ("Hidden Space:", s.hidden_space_bytes),
+        ("Purgeable:", s.purgeable_bytes.filter(|&b| b > 0)),
+        ("Clone Overlap:", s.clone_overlap_bytes.filter(|&b| b > 0)),
+    ] {
+        if let Some(bytes) = val {
+            writeln!(out, "{label:<19}{}", fmt(bytes))?;
+        }
     }
+    if s.dataless_file_count > 0 {
+        let dl_cnt = format_count(s.dataless_file_count);
+        let dl_logi = fmt(s.dataless_logical_bytes);
+        let noun = if s.dataless_file_count == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        writeln!(
+            out,
+            "Cloud Dataless:    {dl_cnt} {noun} ({dl_logi} logical)"
+        )?;
+    }
+    let perm_denied = format_count(s.permission_denied_count);
     writeln!(out, "Permission Denied: {perm_denied}")?;
     if let Some(scan_id) = saved_scan_id {
         writeln!(out, "Saved Snapshot:    #{scan_id}")?;
@@ -172,68 +191,6 @@ pub(crate) fn write_bloat(
                 format_bytes(finding.reclaimable_bytes, unit),
                 finding.rule_name.clone(),
                 finding.relative_path.clone(),
-            ]
-        })
-        .collect();
-
-    write_table(out, &headers, &alignments, &rows)
-}
-
-pub(crate) fn write_diff(
-    out: &mut impl Write,
-    root_path: &str,
-    diff: Option<&(ScanRecord, ScanRecord, Vec<DirDelta>)>,
-    top: usize,
-    unit: SizeUnit,
-    json: bool,
-) -> anyhow::Result<()> {
-    if json {
-        return json_output::write_diff_json(out, root_path, diff, top);
-    }
-
-    let Some((prev, latest, deltas)) = diff else {
-        writeln!(
-            out,
-            "No diff available for '{root_path}': fewer than 2 saved snapshots exist."
-        )?;
-        writeln!(
-            out,
-            "Run `sektor-cli scan <PATH> --save` at least twice to track directory changes."
-        )?;
-        return Ok(());
-    };
-
-    let total_delta =
-        saturating_signed_diff(latest.total_physical_bytes, prev.total_physical_bytes);
-    let prev_ts = format_unix_timestamp(prev.scanned_at);
-    let latest_ts = format_unix_timestamp(latest.scanned_at);
-    let prev_sz = format_bytes(prev.total_physical_bytes, unit);
-    let latest_sz = format_bytes(latest.total_physical_bytes, unit);
-    writeln!(out, "Root:     {root_path}")?;
-    writeln!(out, "Previous: #{} ({prev_ts}) - {prev_sz}", prev.id)?;
-    writeln!(out, "Latest:   #{} ({latest_ts}) - {latest_sz}", latest.id)?;
-    writeln!(out, "Net:      {}", format_signed_delta(total_delta, unit))?;
-    writeln!(out)?;
-
-    if deltas.is_empty() {
-        writeln!(out, "No directory size changes between the two snapshots.")?;
-        return Ok(());
-    }
-    let shown = &deltas[..deltas.len().min(top)];
-    if shown.is_empty() {
-        return Ok(());
-    }
-
-    let headers = ["Delta", "Previous", "Current", "Directory"];
-    let alignments = [Right, Right, Right, Left];
-    let rows: Vec<Vec<String>> = shown
-        .iter()
-        .map(|delta| {
-            vec![
-                format_signed_delta(delta.delta_bytes, unit),
-                format_bytes(delta.prev_bytes, unit),
-                format_bytes(delta.curr_bytes, unit),
-                delta.rel_path.clone(),
             ]
         })
         .collect();

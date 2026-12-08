@@ -1,9 +1,10 @@
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sektor_core::CoreError;
+use sektor_core::{CoreError, ScanStats, ScanTree, VolumeInfo};
 
-use super::{ScanEvent, scan_blocking, start_scan};
+use super::{ScanEvent, apply_volume_info, scan_blocking, start_scan};
 use crate::runtime::AsyncRuntime;
 
 #[test]
@@ -161,4 +162,56 @@ fn test_walk_progress_ratio_reaches_full_completion_across_nested_dirs() {
     let ctx = WalkContext::new(dir.path(), &cancel, None);
     let _ = walk_root(&ctx, dir.path(), 0).expect("walk_root");
     assert!((ctx.progress_ratio() - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn test_apply_volume_info_handles_purgeable_hidden_and_clone_overlap() {
+    let vol = VolumeInfo {
+        name: "Macintosh HD".to_owned(),
+        mount_point: PathBuf::from("/"),
+        fs_type: "apfs".to_owned(),
+        total_bytes: 500_000,
+        available_bytes: 200_000,
+        used_bytes: 300_000,
+        purgeable_bytes: Some(25_000),
+        is_internal: true,
+        is_read_only: false,
+    };
+
+    // Subdirectory scan: propagates purgeable_bytes without setting hidden/clone overlap.
+    let mut sub_tree = ScanTree {
+        root_path: PathBuf::from("/Users/alice"),
+        nodes: Vec::new(),
+        names: String::new(),
+        stats: ScanStats {
+            total_physical_bytes: 100_000,
+            ..ScanStats::default()
+        },
+    };
+    apply_volume_info(&mut sub_tree, &vol);
+    assert_eq!(sub_tree.stats.purgeable_bytes, Some(25_000));
+    assert_eq!(sub_tree.stats.hidden_space_bytes, None);
+    assert_eq!(sub_tree.stats.clone_overlap_bytes, None);
+
+    // Volume-root scan with hidden space (scanned < used).
+    let mut root_tree = ScanTree {
+        root_path: PathBuf::from("/"),
+        nodes: Vec::new(),
+        names: String::new(),
+        stats: ScanStats {
+            total_physical_bytes: 260_000,
+            clone_overlap_bytes: Some(9_999),
+            ..ScanStats::default()
+        },
+    };
+    apply_volume_info(&mut root_tree, &vol);
+    assert_eq!(root_tree.stats.purgeable_bytes, Some(25_000));
+    assert_eq!(root_tree.stats.hidden_space_bytes, Some(40_000));
+    assert_eq!(root_tree.stats.clone_overlap_bytes, None);
+
+    // Volume-root scan with APFS clone overlap (scanned > used).
+    root_tree.stats.total_physical_bytes = 350_000;
+    apply_volume_info(&mut root_tree, &vol);
+    assert_eq!(root_tree.stats.clone_overlap_bytes, Some(50_000));
+    assert_eq!(root_tree.stats.hidden_space_bytes, Some(0));
 }

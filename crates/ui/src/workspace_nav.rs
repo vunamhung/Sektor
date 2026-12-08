@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use gpui::{Context, Entity, Focusable as _, KeyDownEvent, Subscription, Window};
+use gpui::{Context, Entity, Subscription, Window};
 use sektor_core::{
     NodeId, NodeKind, WindowGeometry, compute_sunburst, compute_treemap, format_bytes,
 };
 
-use crate::state::{ActiveSection, build_direct_entries, search_subtree_entries};
+use crate::state::{build_direct_entries, search_subtree_entries};
 use crate::sunburst_canvas::{SunburstEvent, SunburstView};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::treemap_canvas::{TreemapEvent, TreemapView};
@@ -18,16 +18,24 @@ const SUNBURST_MAX_DEPTH: u8 = 4;
 /// Wires child entity and window-bounds subscriptions for [`WorkspaceView`].
 pub(crate) fn wire_subscriptions(
     search_input: &Entity<TextInput>,
+    cleanup_search_input: &Entity<TextInput>,
     sunburst_view: &Entity<SunburstView>,
     treemap_view: &Entity<TreemapView>,
     window: &mut Window,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> Vec<Subscription> {
-    let search_sub = cx.subscribe(search_input, |this, _, event, cx| {
-        if matches!(event, TextInputEvent::Change) {
-            this.on_search_change(cx);
-        }
+    let search_sub = cx.subscribe_in(search_input, window, |this, _, ev, win, cx| match ev {
+        TextInputEvent::Change => this.on_search_change(cx),
+        TextInputEvent::Submit => this.focus_handle.focus(win),
     });
+    let cleanup_search_sub = cx.subscribe_in(
+        cleanup_search_input,
+        window,
+        |this, _, ev, win, cx| match ev {
+            TextInputEvent::Change => this.on_cleanup_search_change(cx),
+            TextInputEvent::Submit => this.focus_handle.focus(win),
+        },
+    );
     let sunburst_sub = cx.subscribe(sunburst_view, |this, _, event, cx| match *event {
         SunburstEvent::Hover(node) if this.hovered_node != node => {
             this.hovered_node = node;
@@ -36,6 +44,7 @@ pub(crate) fn wire_subscriptions(
         SunburstEvent::Hover(_) => {}
         SunburstEvent::DrillDown(id) => this.drill_into_chart_node(id, cx),
         SunburstEvent::NavigateUp => this.navigate_up(cx),
+        SunburstEvent::ContextMenu(id, pos) => this.open_context_menu(id, pos, cx),
     });
     let treemap_sub = cx.subscribe(treemap_view, |this, _, event, cx| match *event {
         TreemapEvent::Hover(node) if this.hovered_node != node => {
@@ -44,6 +53,7 @@ pub(crate) fn wire_subscriptions(
         }
         TreemapEvent::Hover(_) => {}
         TreemapEvent::DrillDown(id) => this.drill_into_chart_node(id, cx),
+        TreemapEvent::ContextMenu(id, pos) => this.open_context_menu(id, pos, cx),
     });
     let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
         let size = window.bounds().size;
@@ -59,45 +69,16 @@ pub(crate) fn wire_subscriptions(
             this.schedule_config_save(cx);
         }
     });
-    vec![search_sub, sunburst_sub, treemap_sub, bounds_sub]
+    vec![
+        search_sub,
+        cleanup_search_sub,
+        sunburst_sub,
+        treemap_sub,
+        bounds_sub,
+    ]
 }
 
 impl WorkspaceView {
-    /// Handles global keyboard shortcuts (`Cmd/Ctrl+K/F/R`, `Escape`, `Backspace`).
-    pub(crate) fn handle_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let cmd_or_ctrl = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
-        let key = event.keystroke.key.as_str();
-        let search_focused = self
-            .search_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-
-        if cmd_or_ctrl && key == "k" {
-            self.toggle_palette(cx);
-        } else if cmd_or_ctrl && key == "f" {
-            if self.section != ActiveSection::Explorer {
-                self.set_section(ActiveSection::Explorer, cx);
-            }
-            self.search_input.read(cx).focus(window);
-        } else if cmd_or_ctrl && key == "r" {
-            self.rescan_active(cx);
-        } else if key == "escape" && self.palette_open {
-            self.close_palette(cx);
-        } else if key == "backspace"
-            && !search_focused
-            && !self.palette_open
-            && self.section == ActiveSection::Explorer
-        {
-            self.navigate_up(cx);
-        }
-    }
-
     /// Recomputes and pushes Sunburst and Treemap geometry for the current focused directory.
     pub(crate) fn sync_visuals(&mut self, cx: &mut Context<'_, Self>) {
         let unit = self.config.size_unit;
@@ -145,6 +126,8 @@ impl WorkspaceView {
         }
         self.focused_node = id;
         self.hovered_node = None;
+        self.pro.selected_list_idx = None;
+        self.pro.context_menu = None;
         self.clear_search_query(cx);
         self.visible_entries = build_direct_entries(&tree, id);
         self.sync_visuals(cx);
@@ -196,6 +179,7 @@ impl WorkspaceView {
             return;
         }
         self.search_query = query;
+        self.pro.selected_list_idx = None;
         self.refresh_visible_entries(cx);
     }
 
@@ -207,11 +191,13 @@ impl WorkspaceView {
             .wrapping_add(1);
         let Some(tree) = self.tree.clone() else {
             self.visible_entries.clear();
+            self.pro.selected_list_idx = None;
             cx.notify();
             return;
         };
         if self.search_query.trim().is_empty() {
             self.visible_entries = build_direct_entries(&tree, self.focused_node);
+            self.clamp_list_selection();
             cx.notify();
             return;
         }
@@ -230,6 +216,7 @@ impl WorkspaceView {
                 let _ = this.update(cx, |view, cx| {
                     if view.search_seq.load(Ordering::Acquire) == seq {
                         view.visible_entries = hits;
+                        view.clamp_list_selection();
                         cx.notify();
                     }
                 });
@@ -246,5 +233,14 @@ impl WorkspaceView {
             self.search_input
                 .update(cx, |input, cx| input.set_value("", cx));
         }
+    }
+
+    pub(crate) fn clamp_list_selection(&mut self) {
+        self.pro.selected_list_idx = self.pro.selected_list_idx.and_then(|idx| {
+            self.visible_entries
+                .len()
+                .checked_sub(1)
+                .map(|last| idx.min(last))
+        });
     }
 }

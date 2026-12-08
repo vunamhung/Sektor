@@ -3,16 +3,29 @@ use std::ops::Range;
 use gpui::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div, uniform_list};
 use rust_i18n::t;
 
+use sektor_core::SizeUnit;
+
 use crate::explorer_row::render_entry_row;
 use crate::theme::{ThemeColors, theme};
 use crate::workspace_view::WorkspaceView;
 
+/// Display flags for a single virtualized Explorer list row.
+#[derive(Debug, Clone, Copy)]
+pub struct RowRenderState {
+    pub row_idx: usize,
+    pub unit: SizeUnit,
+    pub staged: bool,
+    pub is_hovered: bool,
+    pub is_selected: bool,
+}
+
 /// Renders the virtualized Explorer item list (or empty-match hint).
 pub fn render_explorer_list(
-    entry_count: usize,
+    view: &WorkspaceView,
     colors: ThemeColors,
     cx: &mut Context<'_, WorkspaceView>,
 ) -> AnyElement {
+    let entry_count = view.visible_entries.len();
     let card = div()
         .flex_1()
         .h_full()
@@ -44,22 +57,28 @@ pub fn render_explorer_list(
                     let colors = theme(cx);
                     let unit = this.config.size_unit;
                     let hovered = this.hovered_node;
-                    this.visible_entries[range]
+                    let selected_idx = this.pro.selected_list_idx;
+                    let start = range.start;
+                    this.visible_entries
+                        .get(range)
+                        .unwrap_or(&[])
                         .iter()
-                        .map(|e| {
-                            let staged = this.is_collected(e.node_id);
-                            render_entry_row(
-                                e,
+                        .enumerate()
+                        .map(|(offset, e)| {
+                            let row_idx = start + offset;
+                            let state = RowRenderState {
+                                row_idx,
                                 unit,
-                                staged,
-                                hovered == Some(e.node_id),
-                                colors,
-                                cx,
-                            )
+                                staged: this.is_collected(e.node_id),
+                                is_hovered: hovered == Some(e.node_id),
+                                is_selected: selected_idx == Some(row_idx),
+                            };
+                            render_entry_row(e, state, colors, cx)
                         })
                         .collect()
                 }),
             )
+            .track_scroll(view.pro.explorer_scroll.clone())
             .flex_1()
             .size_full(),
         )

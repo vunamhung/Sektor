@@ -2,8 +2,9 @@ use std::io::Write;
 use std::path::Path;
 
 use sektor_core::{
-    ApfsSnapshotInfo, BloatFinding, DirDelta, FileCategory, FullDiskAccessStatus, NodeKind,
-    ScanRecord, ScanStats, ScanTree, VolumeInfo, format_percent, saturating_signed_diff,
+    ApfsSnapshotInfo, BloatFinding, DirDelta, DuplicateGroup, FileCategory, FullDiskAccessStatus,
+    LargestFileEntry, NodeKind, ScanRecord, ScanStats, ScanTree, VolumeInfo, format_percent,
+    saturating_signed_diff,
 };
 use serde::Serialize;
 
@@ -68,6 +69,27 @@ struct DiffPayload<'a> {
     latest: Option<&'a ScanRecord>,
     total_delta_bytes: Option<i64>,
     deltas: &'a [DirDelta],
+}
+
+#[derive(Serialize)]
+struct LargestPayload<'a> {
+    root_path: String,
+    sync_mode: &'static str,
+    min_bytes: u64,
+    total_bytes: u64,
+    file_count: usize,
+    files: &'a [LargestFileEntry],
+}
+
+#[derive(Serialize)]
+struct DupesPayload<'a> {
+    root_path: String,
+    sync_mode: &'static str,
+    min_bytes: u64,
+    group_count: usize,
+    duplicate_file_count: usize,
+    total_reclaimable_bytes: u64,
+    groups: &'a [DuplicateGroup],
 }
 
 pub(crate) fn write_volumes_json(
@@ -168,6 +190,50 @@ pub(crate) fn write_diff_json(
             total_delta_bytes: None,
             deltas: &[],
         },
+    };
+    write_pretty_json(out, &payload)
+}
+
+pub(crate) fn write_largest_json(
+    out: &mut impl Write,
+    root_path: &Path,
+    min_bytes: u64,
+    sync_mode: ScanSyncMode,
+    files: &[LargestFileEntry],
+) -> anyhow::Result<()> {
+    let total_bytes = files
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.physical_size));
+    let payload = LargestPayload {
+        root_path: root_path.display().to_string(),
+        sync_mode: sync_mode.as_str(),
+        min_bytes,
+        total_bytes,
+        file_count: files.len(),
+        files,
+    };
+    write_pretty_json(out, &payload)
+}
+
+pub(crate) fn write_dupes_json(
+    out: &mut impl Write,
+    root_path: &Path,
+    min_bytes: u64,
+    sync_mode: ScanSyncMode,
+    groups: &[DuplicateGroup],
+) -> anyhow::Result<()> {
+    let duplicate_file_count = groups.iter().map(|g| g.files.len()).sum();
+    let total_reclaimable_bytes = groups
+        .iter()
+        .fold(0u64, |acc, g| acc.saturating_add(g.reclaimable_bytes));
+    let payload = DupesPayload {
+        root_path: root_path.display().to_string(),
+        sync_mode: sync_mode.as_str(),
+        min_bytes,
+        group_count: groups.len(),
+        duplicate_file_count,
+        total_reclaimable_bytes,
+        groups,
     };
     write_pretty_json(out, &payload)
 }

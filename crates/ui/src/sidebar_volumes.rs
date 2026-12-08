@@ -6,6 +6,7 @@ use rust_i18n::t;
 use sektor_core::{FullDiskAccessStatus, SizeUnit, VolumeInfo, format_bytes};
 
 use crate::primitives::{ButtonVariant, badge, button, progress_bar};
+use crate::state::ActiveSection;
 use crate::theme::ThemeColors;
 use crate::workspace_view::WorkspaceView;
 
@@ -165,10 +166,18 @@ pub fn render_footer(
 
     if snapshot_count > 0 {
         let plural = if snapshot_count == 1 { "" } else { "s" };
-        footer = footer.child(badge(
-            format!("{snapshot_count} APFS snapshot{plural}"),
-            colors.accent,
-        ));
+        footer = footer.child(
+            div()
+                .id("sidebar-apfs-snapshots")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_section(ActiveSection::Snapshots, window, cx);
+                }))
+                .child(badge(
+                    format!("{snapshot_count} APFS snapshot{plural}"),
+                    colors.accent,
+                )),
+        );
     }
     footer
 }

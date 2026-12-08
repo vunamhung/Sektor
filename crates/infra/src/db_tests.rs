@@ -14,6 +14,7 @@ fn build_tree(root: &str, dirs: &[(&str, u64)], duration_ms: u64) -> ScanTree {
             logical_size: 0,
             modified_epoch: 100,
             permission_denied: false,
+            cloud_dataless: false,
             children: vec![RawTreeNode {
                 name: "payload.bin".to_owned(),
                 kind: NodeKind::File,
@@ -21,6 +22,7 @@ fn build_tree(root: &str, dirs: &[(&str, u64)], duration_ms: u64) -> ScanTree {
                 logical_size: size,
                 modified_epoch: 100,
                 permission_denied: false,
+                cloud_dataless: false,
                 children: Vec::new(),
             }],
         })
@@ -32,6 +34,7 @@ fn build_tree(root: &str, dirs: &[(&str, u64)], duration_ms: u64) -> ScanTree {
         logical_size: 0,
         modified_epoch: 100,
         permission_denied: false,
+        cloud_dataless: false,
         children,
     };
     let stats = ScanStats {
@@ -144,4 +147,57 @@ fn test_latest_diff_for_root() {
     assert_eq!(deltas[1].delta_bytes, 2_500);
     assert_eq!(deltas[2].rel_path, "OldBuild");
     assert_eq!(deltas[2].delta_bytes, -500);
+}
+
+#[test]
+fn test_maybe_save_live_snapshot_respects_time_and_delta_thresholds() {
+    let db = Database::open_in_memory().expect("open in memory");
+    let root = "/Users/alice";
+
+    // First call with no prior scan always saves.
+    let t1 = build_tree(root, &[("Caches", 50_000)], 10);
+    assert!(
+        db.maybe_save_live_snapshot(&t1, 300, 10_000)
+            .expect("initial save")
+    );
+    assert_eq!(db.list_scans(Some(root), 10).expect("list 1").len(), 1);
+
+    // Small delta within interval is skipped.
+    let t2 = build_tree(root, &[("Caches", 52_000)], 10);
+    assert!(
+        !db.maybe_save_live_snapshot(&t2, 300, 10_000)
+            .expect("skip small delta")
+    );
+    assert_eq!(db.list_scans(Some(root), 10).expect("list 2").len(), 1);
+
+    // Large growth delta triggers save immediately.
+    let t3 = build_tree(root, &[("Caches", 65_000)], 10);
+    assert!(
+        db.maybe_save_live_snapshot(&t3, 300, 10_000)
+            .expect("save growth delta")
+    );
+    assert_eq!(db.list_scans(Some(root), 10).expect("list 3").len(), 2);
+
+    // Large shrinkage delta triggers save via abs_diff.
+    let t4 = build_tree(root, &[("Caches", 50_000)], 10);
+    assert!(
+        db.maybe_save_live_snapshot(&t4, 300, 10_000)
+            .expect("save shrink delta")
+    );
+    assert_eq!(db.list_scans(Some(root), 10).expect("list 4").len(), 3);
+
+    // Backdate latest row beyond min_interval_secs; zero-delta tree now saves.
+    {
+        let conn = db.conn.lock();
+        conn.execute(
+            "UPDATE scans SET scanned_at = scanned_at - 600 WHERE root_path = ?1",
+            [root],
+        )
+        .expect("backdate scanned_at");
+    }
+    assert!(
+        db.maybe_save_live_snapshot(&t4, 300, 10_000)
+            .expect("save after interval")
+    );
+    assert_eq!(db.list_scans(Some(root), 10).expect("list 5").len(), 4);
 }

@@ -34,10 +34,12 @@ pub struct FileNode {
     pub category: FileCategory,
     pub permission_denied: bool,
     pub deleted: bool,
+    pub cloud_dataless: bool,
 }
 
 /// Summary statistics for a completed scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScanStats {
     pub total_physical_bytes: u64,
     pub total_logical_bytes: u64,
@@ -50,6 +52,10 @@ pub struct ScanStats {
     pub volume_total_bytes: Option<u64>,
     pub volume_free_bytes: Option<u64>,
     pub hidden_space_bytes: Option<u64>,
+    pub dataless_file_count: u64,
+    pub dataless_logical_bytes: u64,
+    pub clone_overlap_bytes: Option<u64>,
+    pub purgeable_bytes: Option<u64>,
 }
 
 /// Lightweight directory summary extracted for SQLite timeline persistence.
@@ -162,6 +168,8 @@ impl ScanTree {
         }
 
         let mut stack = vec![id];
+        let mut dl_count = 0u64;
+        let mut dl_logical = 0u64;
         while let Some(nid) = stack.pop() {
             let Some(node) = self.nodes.get_mut(nid.0 as usize) else {
                 continue;
@@ -170,6 +178,10 @@ impl ScanTree {
                 continue;
             }
             node.deleted = true;
+            if node.kind == NodeKind::File && node.cloud_dataless {
+                dl_count += 1;
+                dl_logical = dl_logical.saturating_add(node.logical_size);
+            }
             stack.extend(self.child_ids(nid));
         }
 
@@ -185,22 +197,13 @@ impl ScanTree {
             cur = parent.parent;
         }
 
-        self.stats.total_physical_bytes = self
-            .stats
-            .total_physical_bytes
-            .saturating_sub(target.physical_size);
-        self.stats.total_logical_bytes = self
-            .stats
-            .total_logical_bytes
-            .saturating_sub(target.logical_size);
-        self.stats.file_count = self
-            .stats
-            .file_count
-            .saturating_sub(u64::from(target.file_count));
-        self.stats.dir_count = self
-            .stats
-            .dir_count
-            .saturating_sub(u64::from(target.dir_count));
+        let s = &mut self.stats;
+        s.total_physical_bytes = s.total_physical_bytes.saturating_sub(target.physical_size);
+        s.total_logical_bytes = s.total_logical_bytes.saturating_sub(target.logical_size);
+        s.file_count = s.file_count.saturating_sub(u64::from(target.file_count));
+        s.dir_count = s.dir_count.saturating_sub(u64::from(target.dir_count));
+        s.dataless_file_count = s.dataless_file_count.saturating_sub(dl_count);
+        s.dataless_logical_bytes = s.dataless_logical_bytes.saturating_sub(dl_logical);
     }
 
     /// Extracts top directories (depth `1..=max_depth`, size `>= min_bytes`) for snapshot diffing.
