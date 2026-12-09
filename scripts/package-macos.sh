@@ -6,7 +6,7 @@ set -euo pipefail
 # Env: SEKTOR_VERSION, APPLE_SIGN_IDENTITY, APPLE_NOTARY_PROFILE
 
 APP_NAME="Sektor"
-BUNDLE_ID="com.vunamhung.sektor"
+BUNDLE_ID="com.z9studio.sektor"
 MIN_MACOS_VERSION="13.0"
 SKIP_BUILD=false
 APP_ONLY=false
