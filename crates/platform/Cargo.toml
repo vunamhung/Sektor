@@ -20,10 +20,12 @@ missing_panics_doc = "allow"
 cast_precision_loss = "allow"
 
 [dependencies]
-libc.workspace = true
 sektor-core.workspace = true
 tracing.workspace = true
 trash.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

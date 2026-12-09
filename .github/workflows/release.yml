@@ -3,14 +3,91 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to release (e.g. v0.9.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
+  prepare:
+    name: Validate Tag & Extract Changelog
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Resolve tag
+        id: resolve
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
+
+      - name: Verify Cargo.toml version and extract CHANGELOG notes
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ steps.resolve.outputs.tag }}"
+          VERSION="${TAG#v}"
+          CARGO_VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_sec = 1; next }
+            /^\[/ { in_sec = 0 }
+            in_sec && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"/ {
+              sub(/^[^"]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' Cargo.toml)"
+
+          if [[ "${VERSION}" != "${CARGO_VERSION}" ]]; then
+            echo "::error::Tag '${TAG}' does not match Cargo.toml workspace version '${CARGO_VERSION}'"
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          awk -v ver="${VERSION}" '
+            index($0, "## [" ver "]") == 1 { found = 1; next }
+            found && index($0, "## [") == 1 { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+
+          if [[ ! -s release-notes.md ]]; then
+            echo "Release ${TAG}" > release-notes.md
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 1
+
   build:
     name: Build (${{ matrix.target }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -18,19 +95,18 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            bin: sektor
-            cli: sektor-cli
+            archive_kind: macos
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            bin: sektor
-            cli: sektor-cli
+            archive_kind: tar_gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            bin: sektor.exe
-            cli: sektor-cli.exe
+            archive_kind: zip
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Install Linux system dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -53,18 +129,87 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
 
       - name: Build distribution binaries
         run: cargo build --profile dist --target ${{ matrix.target }} -p sektor -p sektor-cli
 
-      - name: Package artifacts
+      - name: Package macOS DMG and CLI tarball
+        if: matrix.archive_kind == 'macos'
+        shell: bash
+        env:
+          SEKTOR_VERSION: ${{ needs.prepare.outputs.version }}
+          CARGO_TARGET_DIR: target/${{ matrix.target }}
+        run: |
+          ./scripts/package-macos.sh --skip-build
+          mkdir -p release-artifacts
+          VERSION="${{ needs.prepare.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          mv "target/${TARGET}/dist/Sektor-${VERSION}.dmg" \
+            "release-artifacts/sektor-${VERSION}-${TARGET}.dmg"
+          tar -czf "release-artifacts/sektor-cli-${VERSION}-${TARGET}.tar.gz" \
+            -C "target/${TARGET}/dist" sektor-cli
+
+      - name: Package Linux tarball
+        if: matrix.archive_kind == 'tar_gz'
         shell: bash
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/dist/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
-          cp "target/${{ matrix.target }}/dist/${{ matrix.cli }}" "dist/${{ matrix.cli }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          STAGE="sektor-${VERSION}-${TARGET}"
+          mkdir -p "release-artifacts" "${STAGE}"
+          cp "target/${TARGET}/dist/sektor" "target/${TARGET}/dist/sektor-cli" README.md CHANGELOG.md "${STAGE}/"
+          tar -czf "release-artifacts/${STAGE}.tar.gz" "${STAGE}"
 
-      - name: Upload release assets
+      - name: Package Windows zip
+        if: matrix.archive_kind == 'zip'
+        shell: pwsh
+        run: |
+          $version = "${{ needs.prepare.outputs.version }}"
+          $target = "${{ matrix.target }}"
+          $stage = "sektor-$version-$target"
+          New-Item -ItemType Directory -Force -Path "release-artifacts", $stage | Out-Null
+          Copy-Item "target\$target\dist\sektor.exe", "target\$target\dist\sektor-cli.exe", "README.md", "CHANGELOG.md" $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "release-artifacts\$stage.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: release-artifacts/*
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: .
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-files
+          sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "Sektor ${{ needs.prepare.outputs.tag }}"
+          body_path: release-notes.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          files: release-files/*
+          generate_release_notes: false

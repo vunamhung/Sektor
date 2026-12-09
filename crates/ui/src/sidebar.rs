@@ -37,7 +37,7 @@ pub fn render_sidebar(
             div()
                 .text_xs()
                 .text_color(colors.muted_foreground)
-                .child("v0.1"),
+                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
         );
 
     let nav_specs = [

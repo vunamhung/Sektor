@@ -42,7 +42,7 @@ pub fn render_context_menu(
     #[cfg(not(target_os = "macos"))]
     let reveal_label = "Reveal in File Manager";
 
-    let mut card = div()
+    let card = div()
         .id("context-menu-card")
         .absolute()
         .left(px(menu.x))
@@ -76,16 +76,14 @@ pub fn render_context_menu(
             )),
         );
     #[cfg(target_os = "macos")]
-    {
-        card = card.child(
-            menu_btn("ctx-preview", "QuickLook Preview", colors).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.close_context_menu(cx);
-                    this.preview_node(node_id, cx);
-                },
-            )),
-        );
-    }
+    let card = card.child(
+        menu_btn("ctx-preview", "QuickLook Preview", colors).on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.close_context_menu(cx);
+                this.preview_node(node_id, cx);
+            },
+        )),
+    );
     let card = card
         .child(
             menu_btn("ctx-terminal", "Open in Terminal", colors).on_click(cx.listener(
