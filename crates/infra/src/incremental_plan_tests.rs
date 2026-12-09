@@ -214,7 +214,8 @@ fn test_trailing_slash_stripping_normalizes_paths() {
         panic!("expected Patch plan");
     };
     assert_eq!(planned.len(), 1);
-    assert_eq!(planned[0].abs_path.as_os_str(), "/ws/sub");
+    assert_eq!(planned[0].abs_path, PathBuf::from("/ws/sub"));
+    assert!(!planned[0].abs_path.to_string_lossy().ends_with(['/', '\\']));
     assert_eq!(planned[0].rel_path, "sub");
 }
 

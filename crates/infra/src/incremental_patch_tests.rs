@@ -21,6 +21,7 @@ fn dirty_dir(base: &Path, rel: &str, recursive: bool) -> FsDirtyDir {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn test_patch_shallow_preserves_cross_dir_hardlink_dedup() {
     let tmp = tempfile::tempdir().expect("tempdir");
